@@ -32,10 +32,18 @@ on:
         description: 可选:自定义 .gguf 下载链接(填了就只测这个,忽略上面的下拉)
         type: string
         default: ""
-      disable_thinking:
-        description: 关闭思考模式(Qwen3.5 等默认会先长篇思考,不关会占满输出长度)
+      thinking:
+        description: 思考档位(off=关闭,最快;low/high=让模型先思考,慢很多,仅对支持的模型有效)
+        type: choice
+        default: "off"
+        options:
+          - "off"
+          - low
+          - high
+      save_outputs:
+        description: 把平票回填、译文、ASS、报告也存进 artifact(注意:仓库公开则任何人可下载)
         type: boolean
-        default: true
+        default: false
 
 jobs:
   prep:
@@ -375,9 +383,9 @@ jobs:
           PY
           cat > run_one.sh <<'SH'
           #!/usr/bin/env bash
-          # 用法: bash run_one.sh <名称> <下载链接> [true|false=是否关闭思考模式] [quick|real|both]
+          # 用法: bash run_one.sh <名称> <下载链接> [off|low|high=思考档位] [quick|real|both]
           set -uo pipefail
-          K="$1"; URL="$2"; NOTHINK="${3:-true}"; MODE="${4:-quick}"
+          K="$1"; URL="$2"; THINK="${3:-off}"; MODE="${4:-quick}"
           O=out/$K; mkdir -p "$O" models; F=models/$K.gguf
           SRV="${SRV:-./llama-server}"
           fail() { echo "$1"; printf '{"server_failed": true, "note": "%s"}\n' "$1" > "$O/meta.json"; exit 0; }
@@ -400,15 +408,21 @@ jobs:
           }
 
           START=$(date +%s); THINK_FLAG="n/a"
-          if [ "$NOTHINK" = "true" ]; then
-            if start_server --chat-template-kwargs '{"enable_thinking":false,"thinking_effort":"low"}'; then THINK_FLAG="关闭思考"
+          case "$THINK" in
+            off)  KW='{"enable_thinking":false,"thinking_effort":"low"}'; export MAXTOK=900 ;;
+            low)  KW='{"thinking_effort":"low"}';  export MAXTOK=4000 ;;
+            high) KW='{"thinking_effort":"high"}'; export MAXTOK=8000 ;;
+            *)    KW=''; export MAXTOK=900 ;;
+          esac
+          if [ -n "$KW" ]; then
+            if start_server --chat-template-kwargs "$KW"; then THINK_FLAG="思考档位=$THINK"
             else
               kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
-              echo "带关闭思考参数起不来,去掉该参数再启动一次(仅此一次,已记录)" 
-              start_server && THINK_FLAG="参数不被支持,未关闭" || { tail -n 50 "$O/srv.log" > "$O/srv_tail.log"; fail "server 没起来(架构可能不被该 llama.cpp 支持),见 srv_tail.log"; }
+              echo "带思考参数起不来,去掉该参数再启动一次(仅此一次,已记录)"
+              start_server && THINK_FLAG="参数不被支持,按模型默认" || { tail -n 50 "$O/srv.log" > "$O/srv_tail.log"; fail "server 没起来(架构可能不被该 llama.cpp 支持),见 srv_tail.log"; }
             fi
           else
-            start_server && THINK_FLAG="未处理" || { tail -n 50 "$O/srv.log" > "$O/srv_tail.log"; fail "server 没起来(架构可能不被该 llama.cpp 支持),见 srv_tail.log"; }
+            start_server && THINK_FLAG="未处理" || { tail -n 50 "$O/srv.log" > "$O/srv_tail.log"; fail "server 没起来,见 srv_tail.log"; }
           fi
           LOAD=$(( $(date +%s) - START ))
 
@@ -438,6 +452,8 @@ jobs:
           ap.add_argument("--url", default=None)
           a = ap.parse_args()
           RW = os.environ["RW"]
+          MAXTOK = int(os.environ.get("MAXTOK", "900"))
+          SAVE = os.environ.get("SAVE", "0") == "1"
           os.makedirs(a.out, exist_ok=True)
           LOG = open(a.out + "/drive.log", "w", encoding="utf-8")
           kw = {"url": a.url} if a.url else {}
@@ -456,6 +472,10 @@ jobs:
 
           R2 = section("prompt2.md", "### 每条的数据含义", "### 存疑块")
           R4 = section("prompt4.md", "### 翻译规则", "编号写")
+          EXTRA = ("补充提醒:①人名(James、Jack、Julie 等)一律保留英文,例如 'Welcome to English Lad, James' 译成"
+                   "'欢迎来到 English Lad,James。';节目名、品牌名也保留英文。②come under、come over 这类非性意义的 come,"
+                   "译成'靠过来/过来',不是'射'。③全句不得出现'来了'字串,例如 'On his way' 译成'他在路上'。"
+                   "④每条译文不超过 24 个汉字(含标点),超过就换更短的说法,但意思不能删。")
           M = {"tps": [], "sec": {}}
           T0 = time.time()
 
@@ -496,7 +516,7 @@ jobs:
                   prompt = ("你在判断字幕平票块。本次由程序执行命令并回填,你只需要输出数据行,不要输出命令、不要解释。\n\n"
                             + R2 + "\n\n列顺序:id time A(底稿) A_by B B_by pA pB pd pd_counts context\n待判数据(制表符分隔,每行一块):\n"
                             + "\n".join(todo_rows) + "\n\n只输出 %d 行,每行格式:条号|A或B或?|理由(10-30字,引用①–⑤)。条号只能用上面出现的。" % len(todo_rows))
-                  text = ask(prompt, 900)
+                  text = ask(prompt, MAXTOK)
                   for l in text.splitlines():
                       m = re.match(r"^\s*(\d+)\s*[|｜]\s*([ABab?？])\s*[|｜]\s*(.+?)\s*$", l)
                       if m and m.group(1) in ids and m.group(1) not in got:
@@ -562,9 +582,9 @@ jobs:
               todo_rows = rows
               for attempt in (1, 2):
                   prompt = ("你在翻译字幕。本次由程序执行命令并回填,你只需要输出数据行,不要输出命令、不要解释。\n\n"
-                            + R4 + "\n\n待译数据(条号<TAB>英文):\n" + "\n".join(todo_rows)
+                            + R4 + "\n\n" + EXTRA + "\n\n待译数据(条号<TAB>英文):\n" + "\n".join(todo_rows)
                             + "\n\n只输出 %d 行,每行格式:条号|中文译文。条号只能用上面出现的,译文里不要出现竖线。" % len(todo_rows))
-                  text = ask(prompt, 900)
+                  text = ask(prompt, MAXTOK)
                   for l in text.splitlines():
                       m = re.match(r"^\s*(\d+)\s*[|｜]\s*(.+?)\s*$", l)
                       if m and str(int(m.group(1))) in key and key[str(int(m.group(1)))] not in got:
@@ -589,10 +609,66 @@ jobs:
               if zstats["zh_pages"] % 5 == 0: say("翻译 第%d页 剩%s" % (zstats["zh_pages"], c2[2] if c2 else "?"))
           M["zh_stats"] = zstats
           M["sec"]["zh"] = round(time.time() - t)
-          M["zh_out"] = sh("zh").strip()
+
+          def zh_over(out):
+              m24 = re.search(r"超24字(\[[^\]]*\])", out); m28 = re.search(r"超28字[^\[]*(\[[^\]]*\])", out)
+              f = lambda m: re.findall(r"'(\d+)'", m.group(1)) if m else []
+              pct = re.search(r"占([\d.]+)%", out)
+              return f(m24), f(m28), float(pct.group(1)) if pct else 0.0
+
+          def task_work():
+              return glob.glob(RW + "/task-*/work")[0]
+
+          def read_tsv(path, cols):
+              d = {}
+              for l in open(path, encoding="utf-8"):
+                  p = l.rstrip("\n").split("\t")
+                  if len(p) >= cols: d[p[0]] = p[1:]
+              return d
+
+          rw_stat = {"rounds": 0, "asked": 0, "changed": 0}
+          zh_out = sh("zh")
+          o24, o28, pct = zh_over(zh_out)
+          M["before_rewrite"] = {"over24": len(o24), "over28": len(o28), "pct24": pct}
+          t = time.time()
+          for rnd in (1, 2):
+              ids = sorted(set(o28) | (set(o24) if pct > 5 else set()))
+              if not ids: break
+              rw_stat["rounds"] += 1
+              tw = task_work()
+              en = read_tsv(tw + "/lines_todo.tsv", 2); cur = read_tsv(tw + "/zh.tsv", 2)
+              for k in range(0, len(ids), 10):
+                  batch = ids[k:k + 10]
+                  rows = ["%s\t%s\t%s" % (i, en.get(i, ["?"])[0], cur.get(i, [""])[0]) for i in batch if i in en]
+                  if not rows: continue
+                  prompt = ("你在把过长的中文字幕改写得更简洁。本次由程序执行命令,你只需要输出数据行,不要解释。\n\n" + EXTRA
+                            + "\n每条改写后不超过 24 个汉字(含标点),意思必须译全,不得删减内容;露骨内容仍直译。\n\n待改写数据(条号<TAB>英文<TAB>当前译文):\n"
+                            + "\n".join(rows) + "\n\n只输出 %d 行,每行格式:条号|新译文(不要出现竖线)。" % len(rows))
+                  text = ask(prompt, MAXTOK)
+                  out_lines = []
+                  for l in text.splitlines():
+                      m = re.match(r"^\s*(\d+)\s*[|｜]\s*(.+?)\s*$", l)
+                      if m and m.group(1).zfill(3) in batch:
+                          i = m.group(1).zfill(3); new_ = m.group(2).replace("|", " ")
+                          rw_stat["asked"] += 1
+                          if new_ != cur.get(i, [""])[0]: rw_stat["changed"] += 1
+                          out_lines.append("%s|%s" % (i, new_))
+                  if out_lines: sh("fill-zh", inp="\n".join(out_lines) + "\n")
+              zh_out = sh("zh")
+              o24, o28, pct = zh_over(zh_out)
+          M["rewrite"] = rw_stat
+          M["after_rewrite"] = {"over24": len(o24), "over28": len(o28), "pct24": pct}
+          M["sec"]["rewrite"] = round(time.time() - t)
+          M["zh_out"] = zh_out.strip()
           build = sh("build")
           M["build_out"] = "\n".join(l for l in build.splitlines() if re.match(r"^(build 完成|未达标项|\*\*未达标项|\| 平票计数|\| 中文>24|\| 中文>28|\| 时长)", l))
           M["sec"]["total"] = round(time.time() - T0)
+          if SAVE:
+              import shutil
+              d = a.out + "/files"; os.makedirs(d, exist_ok=True)
+              tw = task_work(); td = os.path.dirname(tw)
+              for src in (tw + "/ties_fill.tsv", tw + "/zh.tsv", td + "/报告.md", td + "/中英双语.ass"):
+                  if os.path.exists(src): shutil.copy(src, d)
 
           # ---------- 抽样 ----------
           samples = []
@@ -615,6 +691,9 @@ jobs:
                  % (agree, len(both), agree_nonq, len(nonq), agree_q, len(refq)),
                  "  ties 命令输出: " + M["ties_out"].replace("\n", " ⏎ ")[-300:],
                  "翻译: 页数=%d 重问页=%d 程序补填(算失败)=%d" % (zstats["zh_pages"], zstats["zh_retry_pages"], zstats["zh_driver_filled"]),
+                 "  改写轮: 轮数=%d 被改写条=%d 实际改变=%d | 改写前 >24字=%d(%.1f%%) >28字=%d → 改写后 >24字=%d(%.1f%%) >28字=%d"
+                 % (rw_stat["rounds"], rw_stat["asked"], rw_stat["changed"], M["before_rewrite"]["over24"], M["before_rewrite"]["pct24"],
+                    M["before_rewrite"]["over28"], M["after_rewrite"]["over24"], M["after_rewrite"]["pct24"], M["after_rewrite"]["over28"]),
                  "  zh 命令输出: " + M["zh_out"].replace("\n", " ⏎ ")[-400:],
                  "build 关键行:", M["build_out"], "抽样(原文→译文):"] + samples
           open(a.out + "/pipeline_summary.txt", "w", encoding="utf-8").write("\n".join(txt) + "\n")
@@ -1139,11 +1218,12 @@ jobs:
         env:
           NAME: ${{ matrix.name }}
           URL: ${{ matrix.url }}
-          NOTHINK: ${{ inputs.disable_thinking }}
+          THINK: ${{ inputs.thinking }}
+          SAVE: ${{ inputs.save_outputs && '1' || '0' }}
           MODE: ${{ inputs.mode }}
         run: |
           export RW="$PWD/rw"
-          bash run_one.sh "$NAME" "$URL" "$NOTHINK" "$MODE"
+          bash run_one.sh "$NAME" "$URL" "$THINK" "$MODE"
       - name: 结果汇总(显示在本次运行页面底部)
         if: always()
         run: |
@@ -1161,6 +1241,7 @@ jobs:
             out/*/real/pipeline_summary.txt
             out/*/real/pipeline.json
             out/*/real/drive.log
+            out/*/real/files/*
             out/*/translate.jsonl
             out/*/tie.jsonl
             out/*/tool.jsonl
