@@ -1,6 +1,8 @@
 # xlate-test:在 GitHub 云服务器上测模型的字幕翻译 / 平票判断 / 工具调用 / 速度和内存
-# 用法:新建仓库(公开私有都行)→ 把本文件存成 .github/workflows/xlate-test.yml → Actions 页选 xlate-test → Run workflow → 下拉选模型
-# 不需要上传任何别的文件,不使用你的任何数据:语料由脚本自动从公开数据集 OPUS-100 抓取(过滤成人和暴力词)。
+# 用法:新建【私有】仓库 → 本文件存成 .github/workflows/xlate-test.yml → Actions 页选 xlate-test → Run workflow → 下拉选模型和测试方式
+# 测试方式 quick:不需要上传任何文件,语料自动从公开数据集 OPUS-100 抓取(过滤成人和暴力词)。
+# 测试方式 real / both:需要把你的 5 个 JSON 和 sub_pipe_v27.py 放进仓库的 data/ 文件夹(见下方 data/ 说明)。
+#   data/36turbo.json  data/36turbo_novad.json  data/36q8gelu.json  data/36q8gelu_novad.json  data/36podlodka_novad.json  data/sub_pipe_v27.py
 name: xlate-test
 on:
   workflow_dispatch:
@@ -14,8 +16,18 @@ on:
           - inkling64_2bit
           - inkling56_2bit
           - gemma48_2bit
+          - spark_x26_q6k
+          - spark_x26_q8
           - baseline_qwen25_3b
-          - 全部(以上5个)
+          - 全部(以上7个)
+      mode:
+        description: 测试方式
+        type: choice
+        default: real
+        options:
+          - real
+          - quick
+          - both
       custom_url:
         description: 可选:自定义 .gguf 下载链接(填了就只测这个,忽略上面的下拉)
         type: string
@@ -46,6 +58,8 @@ jobs:
            "inkling64_2bit": HF + "/AmSach/Inkling-2-Mini-MAPLE-Sub5GB-GGUF/resolve/main/Inkling-2-Mini-MAPLE-64exp-Work-IQ2_XXS.gguf",
            "inkling56_2bit": HF + "/AmSach/Inkling-2-Mini-MAPLE-Sub5GB-GGUF/resolve/main/Inkling-2-Mini-MAPLE-56exp-Blended-IQ2_XXS.gguf",
            "gemma48_2bit": HF + "/AmSach/Gemma-4-26B-A4B-MAPLE-Sub5GB-GGUF/resolve/main/gemma-4-26B-A4B-MAPLE-IQ2_XXS.gguf",
+           "spark_x26_q6k": HF + "/bartowski/Spark-X2.6-4B-GGUF/resolve/main/Spark-X2.6-4B-Q6_K.gguf",
+           "spark_x26_q8": HF + "/bartowski/Spark-X2.6-4B-GGUF/resolve/main/Spark-X2.6-4B-Q8_0.gguf",
            "baseline_qwen25_3b": HF + "/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
           }
           m, cu = os.environ["M"], os.environ["CU"].strip()
@@ -361,9 +375,9 @@ jobs:
           PY
           cat > run_one.sh <<'SH'
           #!/usr/bin/env bash
-          # 用法: bash run_one.sh <名称> <下载链接> [true|false=是否关闭思考模式]
+          # 用法: bash run_one.sh <名称> <下载链接> [true|false=是否关闭思考模式] [quick|real|both]
           set -uo pipefail
-          K="$1"; URL="$2"; NOTHINK="${3:-true}"
+          K="$1"; URL="$2"; NOTHINK="${3:-true}"; MODE="${4:-quick}"
           O=out/$K; mkdir -p "$O" models; F=models/$K.gguf
           SRV="${SRV:-./llama-server}"
           fail() { echo "$1"; printf '{"server_failed": true, "note": "%s"}\n' "$1" > "$O/meta.json"; exit 0; }
@@ -374,7 +388,7 @@ jobs:
           [ "$SZ" -ge 100000000 ] || fail "文件只有 $SZ 字节,不是模型"
 
           start_server() { # $@ = 额外参数
-            "$SRV" -m "$F" -c 4096 -t "$(nproc)" --port 8080 --jinja --temp 0.2 --seed 42 "$@" \
+            "$SRV" -m "$F" -c 8192 -t "$(nproc)" --port 8080 --jinja --temp 0.2 --seed 42 "$@" \
                 > "$O/srv.log" 2>&1 < /dev/null &
             PID=$!
             for i in $(seq 1 240); do
@@ -387,7 +401,7 @@ jobs:
 
           START=$(date +%s); THINK_FLAG="n/a"
           if [ "$NOTHINK" = "true" ]; then
-            if start_server --chat-template-kwargs '{"enable_thinking":false}'; then THINK_FLAG="关闭思考"
+            if start_server --chat-template-kwargs '{"enable_thinking":false,"thinking_effort":"low"}'; then THINK_FLAG="关闭思考"
             else
               kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
               echo "带关闭思考参数起不来,去掉该参数再启动一次(仅此一次,已记录)" 
@@ -398,14 +412,676 @@ jobs:
           fi
           LOAD=$(( $(date +%s) - START ))
 
-          python3 translate_test.py --out "$O/translate.jsonl" 2> "$O/translate.log"
-          python3 tie_test.py       --out "$O/tie.jsonl"       2> "$O/tie.log"
-          python3 tool_test.py      --out "$O/tool.jsonl"      2> "$O/tool.log"
+          if [ "$MODE" != "real" ]; then
+            python3 translate_test.py --out "$O/translate.jsonl" 2> "$O/translate.log"
+            python3 tie_test.py       --out "$O/tie.jsonl"       2> "$O/tie.log"
+            python3 tool_test.py      --out "$O/tool.jsonl"      2> "$O/tool.log"
+          fi
+          if [ "$MODE" != "quick" ]; then
+            python3 drive.py --out "$O/real" 2> "$O/real.log" || echo "drive.py 异常退出,见 real.log"
+          fi
           RSS=$(grep VmHWM /proc/$PID/status 2>/dev/null | awk '{print $2}')
           printf '{"size_bytes": %s, "load_s": %s, "rss_kb": %s, "thinking": "%s"}\n' "$SZ" "$LOAD" "${RSS:-0}" "$THINK_FLAG" > "$O/meta.json"
           kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
           rm -f "$F"
           SH
+          cat > drive.py <<'PY'
+          #!/usr/bin/env python3
+          """真实流水线驱动:代替"会调工具的助手"。命令由本程序执行(run.sh),模型只负责输出数据行。
+          流程:prep → 判平票(循环) → ties → lines → 翻译(循环) → zh → build。
+          模型漏填/格式错的条:最多针对缺的条再问一次(已记录);仍缺就由程序补占位并计入失败,不会假装成功。"""
+          import argparse, glob, json, os, random, re, subprocess, sys, time
+          from common import chat, strip_think
+
+          ap = argparse.ArgumentParser()
+          ap.add_argument("--out", required=True)
+          ap.add_argument("--url", default=None)
+          a = ap.parse_args()
+          RW = os.environ["RW"]
+          os.makedirs(a.out, exist_ok=True)
+          LOG = open(a.out + "/drive.log", "w", encoding="utf-8")
+          kw = {"url": a.url} if a.url else {}
+
+          def say(*x):
+              s = " ".join(str(i) for i in x); print(s, file=sys.stderr); LOG.write(s + "\n"); LOG.flush()
+
+          def sh(*args, inp=None):
+              p = subprocess.run(["bash", RW + "/run.sh", *args], input=inp, capture_output=True, text=True, timeout=7200)
+              return (p.stdout or "") + (p.stderr or "")
+
+          def section(path, start, end=None):
+              t = open(path, encoding="utf-8").read(); i = t.index(start)
+              j = t.index(end, i) if end else len(t)
+              return t[i:j].strip()
+
+          R2 = section("prompt2.md", "### 每条的数据含义", "### 存疑块")
+          R4 = section("prompt4.md", "### 翻译规则", "编号写")
+          M = {"tps": [], "sec": {}}
+          T0 = time.time()
+
+          def ask(prompt, max_tokens):
+              try:
+                  m, dt, tps = chat([{"role": "user", "content": prompt}], max_tokens=max_tokens, **kw)
+                  if tps: M["tps"].append(tps)
+                  return strip_think(m.get("content"))
+              except Exception as e:
+                  say("请求失败", repr(e)); return ""
+
+          def rows_of(out):
+              return [l for l in out.splitlines() if re.match(r"^\d+\t", l)]
+
+          def counts(prog, label):
+              m = re.search(label + r": 共 (\d+) 条，已填 (\d+) 条，未填 (\d+) 条", prog)
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          # ---------- 1 prep ----------
+          prep = sh("prep"); say(prep.strip().splitlines()[-3:] if prep.strip() else "prep 无输出")
+          M["prep"] = prep.strip()
+
+          # ---------- 2 平票 ----------
+          answers = {}      # id -> (choice, reason) 模型自己给的
+          stats = {"ties_retry_pages": 0, "ties_driver_filled": 0, "ties_pages": 0}
+          t = time.time(); stall = 0
+          for _ in range(100):
+              c = counts(sh("progress"), "平票")
+              if c is None or c[2] == 0: break
+              page = sh("show-ties", "next")
+              rows = rows_of(page)
+              if not rows: break
+              ids = [r.split("\t")[0] for r in rows]
+              stats["ties_pages"] += 1
+              got = {}
+              todo_rows = rows
+              for attempt in (1, 2):
+                  prompt = ("你在判断字幕平票块。本次由程序执行命令并回填,你只需要输出数据行,不要输出命令、不要解释。\n\n"
+                            + R2 + "\n\n列顺序:id time A(底稿) A_by B B_by pA pB pd pd_counts context\n待判数据(制表符分隔,每行一块):\n"
+                            + "\n".join(todo_rows) + "\n\n只输出 %d 行,每行格式:条号|A或B或?|理由(10-30字,引用①–⑤)。条号只能用上面出现的。" % len(todo_rows))
+                  text = ask(prompt, 900)
+                  for l in text.splitlines():
+                      m = re.match(r"^\s*(\d+)\s*[|｜]\s*([ABab?？])\s*[|｜]\s*(.+?)\s*$", l)
+                      if m and m.group(1) in ids and m.group(1) not in got:
+                          got[m.group(1)] = (m.group(2).replace("？", "?").upper(), m.group(3).replace("|", " "))
+                  miss = [i for i in ids if i not in got]
+                  if not miss: break
+                  if attempt == 1:
+                      stats["ties_retry_pages"] += 1
+                      todo_rows = [r for r in rows if r.split("\t")[0] in miss]
+              lines = ["%s|%s|%s" % (i, c_, r_) for i, (c_, r_) in got.items()]
+              for i in ids:
+                  if i not in got:
+                      stats["ties_driver_filled"] += 1
+                      lines.append("%s|?|模型未作答,由测试程序补填问号" % i)
+              answers.update(got)
+              sh("fill-ties", inp="\n".join(lines) + "\n")
+              c2 = counts(sh("progress"), "平票")
+              if c2 and c and c2[2] >= c[2]:
+                  stall += 1
+                  if stall >= 3: say("平票回填没有进展,停止"); break
+              else:
+                  stall = 0
+              say("平票 第%d页 模型答%d/%d 剩%s" % (stats["ties_pages"], len(got), len(ids), c2[2] if c2 else "?"))
+          M["ties_out"] = sh("ties").strip()
+          M["sec"]["ties"] = round(time.time() - t)
+
+          # 与参考对照(参考=Claude 按同一规则判的,不是标准答案)
+          ref = {}
+          if os.path.exists("ties_ref.tsv"):
+              for l in open("ties_ref.tsv", encoding="utf-8"):
+                  p = l.rstrip("\n").split("\t")
+                  if len(p) >= 2: ref[p[0]] = p[1]
+          dist = {"A": 0, "B": 0, "?": 0}
+          for c_, _r in answers.values(): dist[c_] += 1
+          both = [i for i in answers if i in ref]
+          agree = sum(1 for i in both if answers[i][0] == ref[i])
+          nonq = [i for i in both if ref[i] != "?"]
+          agree_nonq = sum(1 for i in nonq if answers[i][0] == ref[i])
+          refq = [i for i in both if ref[i] == "?"]
+          agree_q = sum(1 for i in refq if answers[i][0] == "?")
+          short = sum(1 for _c, r_ in answers.values() if len(r_) < 10)
+          long_ = sum(1 for _c, r_ in answers.values() if len(r_) > 30)
+          M["ties"] = {"answered": len(answers), "dist": dist, "with_ref": len(both), "agree": agree,
+                       "nonq_total": len(nonq), "agree_nonq": agree_nonq, "refq_total": len(refq), "agree_q": agree_q,
+                       "reason_short": short, "reason_long": long_, **stats}
+
+          # ---------- 3 lines ----------
+          M["lines_out"] = sh("lines").strip(); say(M["lines_out"][-200:])
+
+          # ---------- 4 翻译 ----------
+          zstats = {"zh_retry_pages": 0, "zh_driver_filled": 0, "zh_pages": 0}
+          t = time.time(); stall = 0
+          for _ in range(200):
+              c = counts(sh("progress"), "翻译")
+              if c is None or c[2] == 0: break
+              page = sh("show-zh", "next")
+              rows = rows_of(page)
+              if not rows: break
+              ids = [r.split("\t")[0] for r in rows]
+              key = {str(int(i)): i for i in ids}
+              zstats["zh_pages"] += 1
+              got = {}
+              todo_rows = rows
+              for attempt in (1, 2):
+                  prompt = ("你在翻译字幕。本次由程序执行命令并回填,你只需要输出数据行,不要输出命令、不要解释。\n\n"
+                            + R4 + "\n\n待译数据(条号<TAB>英文):\n" + "\n".join(todo_rows)
+                            + "\n\n只输出 %d 行,每行格式:条号|中文译文。条号只能用上面出现的,译文里不要出现竖线。" % len(todo_rows))
+                  text = ask(prompt, 900)
+                  for l in text.splitlines():
+                      m = re.match(r"^\s*(\d+)\s*[|｜]\s*(.+?)\s*$", l)
+                      if m and str(int(m.group(1))) in key and key[str(int(m.group(1)))] not in got:
+                          got[key[str(int(m.group(1)))]] = m.group(2).replace("|", " ")
+                  miss = [i for i in ids if i not in got]
+                  if not miss: break
+                  if attempt == 1:
+                      zstats["zh_retry_pages"] += 1
+                      todo_rows = [r for r in rows if r.split("\t")[0] in miss]
+              lines = ["%s|%s" % (i, z) for i, z in got.items()]
+              for i in ids:
+                  if i not in got:
+                      zstats["zh_driver_filled"] += 1
+                      lines.append("%s|（模型未译）" % i)
+              sh("fill-zh", inp="\n".join(lines) + "\n")
+              c2 = counts(sh("progress"), "翻译")
+              if c2 and c and c2[2] >= c[2]:
+                  stall += 1
+                  if stall >= 3: say("翻译回填没有进展,停止"); break
+              else:
+                  stall = 0
+              if zstats["zh_pages"] % 5 == 0: say("翻译 第%d页 剩%s" % (zstats["zh_pages"], c2[2] if c2 else "?"))
+          M["zh_stats"] = zstats
+          M["sec"]["zh"] = round(time.time() - t)
+          M["zh_out"] = sh("zh").strip()
+          build = sh("build")
+          M["build_out"] = "\n".join(l for l in build.splitlines() if re.match(r"^(build 完成|未达标项|\*\*未达标项|\| 平票计数|\| 中文>24|\| 中文>28|\| 时长)", l))
+          M["sec"]["total"] = round(time.time() - T0)
+
+          # ---------- 抽样 ----------
+          samples = []
+          try:
+              task = glob.glob(RW + "/task-*/work")[0]
+              en = [l.rstrip("\n").split("\t") for l in open(task + "/lines_todo.tsv", encoding="utf-8") if l.strip()]
+              zh = dict(l.rstrip("\n").split("\t", 1) for l in open(task + "/zh.tsv", encoding="utf-8") if "\t" in l)
+              for k in range(0, len(en), max(1, len(en) // 15)):
+                  samples.append("%s  %s\n      → %s" % (en[k][0], en[k][1], zh.get(en[k][0], "(无)")))
+          except Exception as e:
+              samples.append("抽样失败 " + repr(e))
+
+          tt = M["ties"]
+          txt = ["真实流水线(用你的 5 个 JSON 和 sub_pipe)",
+                 "耗时: 平票 %ss | 翻译 %ss | 全程 %ss | 平均 %.1f token/s" % (M["sec"]["ties"], M["sec"]["zh"], M["sec"]["total"],
+                       sum(M["tps"]) / len(M["tps"]) if M["tps"] else 0),
+                 "平票: 模型作答 %d 块 | A=%d B=%d ?=%d | 理由<10字=%d >30字=%d | 重问页=%d | 程序补填(算失败)=%d"
+                 % (tt["answered"], dist["A"], dist["B"], dist["?"], short, long_, stats["ties_retry_pages"], stats["ties_driver_filled"]),
+                 "  与参考一致: 全部 %d/%d;参考非? %d/%d;参考为? %d/%d(参考是 Claude 按同规则判的,不是标准答案)"
+                 % (agree, len(both), agree_nonq, len(nonq), agree_q, len(refq)),
+                 "  ties 命令输出: " + M["ties_out"].replace("\n", " ⏎ ")[-300:],
+                 "翻译: 页数=%d 重问页=%d 程序补填(算失败)=%d" % (zstats["zh_pages"], zstats["zh_retry_pages"], zstats["zh_driver_filled"]),
+                 "  zh 命令输出: " + M["zh_out"].replace("\n", " ⏎ ")[-400:],
+                 "build 关键行:", M["build_out"], "抽样(原文→译文):"] + samples
+          open(a.out + "/pipeline_summary.txt", "w", encoding="utf-8").write("\n".join(txt) + "\n")
+          json.dump(M, open(a.out + "/pipeline.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+          print("\n".join(txt))
+          PY
+          cat > run.sh <<'SH'
+          #!/bin/sh
+          # 通用入口：自动找任务目录，模型只需要给“步骤名”，没有任何变量可拼错
+          set -e
+          STEP="$1"
+          S=/root/work/sub_pipe_v27.py
+
+          # 待办是否全部已填:输出缺几条
+          missing() { # $1=todo $2=fill
+            python3 - "$1" "$2" <<'PYM'
+          import sys, pathlib
+          t, f = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          if not t.exists(): print(-1); sys.exit()
+          L = [l for l in t.read_text().splitlines() if l.strip()]
+          if L and not L[0].split('\t')[0].isdigit(): L = L[1:]
+          ids = {l.split('\t')[0] for l in L}
+          got = {l.split('\t')[0] for l in f.read_text().splitlines() if l.strip()} if f.exists() else set()
+          print(len(ids - got))
+          PYM
+          }
+          # 待办首行是不是表头:是则 H=1,否则 H=0
+          hdr() { if head -1 "$1" | cut -f1 | grep -q '^[0-9][0-9]*$'; then echo 0; else echo 1; fi; }
+
+          # 最新一个含 *.json 的子目录（跳过 archive-*）；同一时间只应有一个任务目录
+          D=""
+          for d in $(ls -dt /root/work/*/ 2>/dev/null); do
+            case "$(basename "$d")" in archive-*) continue ;; esac
+            if ls "$d"*.json >/dev/null 2>&1; then D="$d"; break; fi
+          done
+
+          if [ "$STEP" != "setup" ]; then
+            [ -n "$D" ] || { echo "找不到任务目录：/root/work 下没有含 *.json 的子目录"; exit 2; }
+            echo "任务目录: $D"
+          fi
+
+          case "$STEP" in
+            status)
+              echo "json 数: $(ls "$D"*.json | wc -l)"
+              ls "$D/work" 2>/dev/null || echo "还没跑过 prep"
+              ;;
+
+            setup)
+              # 建任务目录并把最近上传的 5 个 json 拷进去；名字可省，默认用时间戳
+              NAME="$2"
+              [ -n "$NAME" ] || NAME="task-$(date +%m%d-%H%M)"
+              NEW="/root/work/$NAME"
+              mkdir -p "$NEW"
+              cp $(ls -t /root/projects/.dsh/attachments/v1/files/*/*/*.json | head -5) "$NEW"/ 2>/dev/null || true
+              echo "新建任务目录: $NEW"
+              echo "json 数: $(ls "$NEW"/*.json 2>/dev/null | wc -l)"
+              ;;
+
+            prep)
+              python3 "$S" prep "$D" | grep -v "^下一步" | tail -6
+              ;;
+
+            ties)
+              python3 "$S" ties "$D" | tail -3
+              ;;
+
+            lines)
+              M=$(missing "$D/work/ties_todo.tsv" "$D/work/ties_fill.tsv")
+              if [ "$M" != "0" ] && [ -s "$D/work/ties_todo.tsv" ]; then
+                echo "拒绝执行：平票还有 $M 条没判（或还没跑 ties）。请先做第 2 段。"
+                exit 3
+              fi
+              python3 "$S" lines "$D" | grep -v "^下一步" | tail -3
+              ;;
+
+            zh)
+              if [ ! -s "$D/work/lines_todo.tsv" ]; then
+                echo "拒绝执行：还没跑 lines（work/lines_todo.tsv 不存在）。请先做第 3 段。"
+                exit 3
+              fi
+              python3 "$S" zh "$D" | tail -3
+              ;;
+
+            build)
+              M=$(missing "$D/work/lines_todo.tsv" "$D/work/zh.tsv")
+              if [ "$M" != "0" ] && [ -s "$D/work/lines_todo.tsv" ]; then
+                echo "拒绝执行：译文还有 $M 条没填。请先做第 4 段。"
+                exit 3
+              fi
+              python3 "$S" build "$D" | tail -70
+              ;;
+
+
+            progress)
+              python3 - "$D" <<'PYEOF'
+          import sys, pathlib
+          d = pathlib.Path(sys.argv[1])/'work'
+          def stat(todo_name, fill_name, label):
+              t = d/todo_name; f = d/fill_name
+              if not t.exists():
+                  print('%s: 还没生成 %s' % (label, todo_name)); return
+              L = [l for l in t.read_text().splitlines() if l.strip()]
+              if L and not L[0].split('\t')[0].isdigit(): L = L[1:]
+              ids = [l.split('\t')[0] for l in L]
+              got = set()
+              if f.exists():
+                  for l in f.read_text().splitlines():
+                      p = l.split('\t')
+                      if p and p[0] in ids: got.add(p[0])
+              print('%s: 共 %d 条，已填 %d 条，未填 %d 条' % (label, len(ids), len(got), len(ids)-len(set(ids)&got)))
+              if len(got) == len(set(ids)):
+                  print('  → 全部填完，可以进入下一步')
+              else:
+                  print('  → 还有 %d 条没填，继续处理下一页' % (len(set(ids))-len(got)))
+          stat('ties_todo.tsv', 'ties_fill.tsv', '平票')
+          stat('lines_todo.tsv', 'zh.tsv', '翻译')
+          PYEOF
+              ;;
+            prompt)
+              case "$2" in
+                "")
+                  for f in /root/work/prompts/*.md; do echo "== $(basename "$f" .md)"; done
+                  ;;
+                *)
+                  IFS=','
+                  for n in $2; do
+                    if [ ! -f "/root/work/prompts/$n.md" ]; then echo "没有第 $n 段"; exit 2; fi
+                    cat "/root/work/prompts/$n.md"
+                  done
+                  unset IFS
+                  ;;
+              esac
+              ;;
+
+            show-ties)
+              P="${2:-1}"
+              F="$D/work/ties_todo.tsv"
+              [ -f "$F" ] || { echo "没有 $F（先跑 prep）"; exit 2; }
+              H=$(hdr "$F")
+              TOTAL=$(( $(wc -l < "$F") - H ))
+              PAGES=$(( (TOTAL + 7) / 8 ))
+              if [ "$P" = "next" ]; then
+                FILLED="$D/work/ties_fill.tsv"
+                P=$(python3 - "$F" "$FILLED" 8 <<'PYEOF'
+          import sys, pathlib
+          todo, fill, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          L = [l for l in pathlib.Path(todo).read_text().splitlines() if l.strip()]
+          if L and not L[0].split('\t')[0].isdigit(): L = L[1:]
+          ids = [l.split('\t')[0] for l in L]
+          done = set()
+          fp = pathlib.Path(fill)
+          if fp.exists():
+              done = {l.split('\t')[0] for l in fp.read_text().splitlines() if l.strip()}
+          pages = [ids[i:i+size] for i in range(0, len(ids), size)]
+          for n, page in enumerate(pages, 1):
+              if any(i not in done for i in page):
+                  print(n); break
+          else:
+              print(len(pages))
+          PYEOF
+          )
+              fi
+              echo "共 $TOTAL 条，分 $PAGES 页，当前第 $P 页"
+              [ "$H" = "1" ] && sed -n '1p' "$F"
+              sed -n "$(( 1 + H + (P-1)*8 )),$(( H + P*8 ))p" "$F"
+              ;;
+
+            show-zh)
+              P="${2:-1}"
+              F="$D/work/lines_todo.tsv"
+              [ -f "$F" ] || { echo "没有 $F（先跑 lines）"; exit 2; }
+              if [ "$P" = "next" ]; then
+                FILLED="$D/work/zh.tsv"
+                P=$(python3 - "$F" "$FILLED" 10 <<'PYEOF'
+          import sys, pathlib
+          todo, fill, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          L = [l for l in pathlib.Path(todo).read_text().splitlines() if l.strip()]
+          if L and not L[0].split('\t')[0].isdigit(): L = L[1:]
+          ids = [l.split('\t')[0] for l in L]
+          done = set()
+          fp = pathlib.Path(fill)
+          if fp.exists():
+              done = {l.split('\t')[0] for l in fp.read_text().splitlines() if l.strip()}
+          pages = [ids[i:i+size] for i in range(0, len(ids), size)]
+          for n, page in enumerate(pages, 1):
+              if any(i not in done for i in page):
+                  print(n); break
+          else:
+              print(len(pages))
+          PYEOF
+          )
+              fi
+              H=$(hdr "$F")
+              TOTAL=$(( $(wc -l < "$F") - H ))
+              PAGES=$(( (TOTAL + 9) / 10 ))
+              echo "共 $TOTAL 条，分 $PAGES 页，当前第 $P 页"
+              [ "$H" = "1" ] && sed -n '1p' "$F"
+              sed -n "$(( 1 + H + (P-1)*10 )),$(( H + P*10 ))p" "$F"
+              ;;
+
+            fill-ties)
+              python3 /root/work/fill.py 3 0 "$D/work/ties_fill.tsv" "$D/work/ties_todo.tsv"
+              ;;
+
+            fill-infer)
+              python3 /root/work/fill.py 3 0 "$D/work/infer_fill.tsv"
+              ;;
+
+            fill-zh)
+              python3 /root/work/fill.py 2 3 "$D/work/zh.tsv" "$D/work/lines_todo.tsv"
+              ;;
+
+            *)
+              echo "用法: run.sh status|setup|prep|ties|lines|zh|build|progress|prompt|show-ties|show-zh|fill-ties|fill-infer|fill-zh"
+              exit 2
+              ;;
+          esac
+
+          # 单条命令阶段结束后,在输出最末尾打印停止横幅
+          case "$STEP" in
+            setup|prep|lines|ties|zh|build)
+              echo ""
+              echo "=== 本段已完成。现在:把上面的输出原样贴给用户,然后立刻结束回复。不要再调用任何命令,不要做下一步,等用户下一条指令。 ==="
+              ;;
+          esac
+          SH
+          cat > fill.py <<'PY'
+          #!/usr/bin/env python3
+          """把模型给的文本合并进 TSV：同 id 覆盖，新 id 追加，其余保留。
+          分隔符支持 制表符 | 竖线 | 全角竖线。编号自动补零。
+          用法: python3 fill.py <期望字段数> <补零宽度> <目标文件> [待办文件] < 输入
+          待办文件给出时:条号不在待办里的行会被跳过并提示(防止模型编造条号)。
+          额外规范化:字段多于期望时,多出的竖线并回最后一列;3 列且第 2 列是 A/B/?(含全角?、小写)时统一成大写。
+          """
+          import sys, pathlib
+
+          want = int(sys.argv[1]) if len(sys.argv) > 1 else 3
+          pad = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+          target = pathlib.Path(sys.argv[3]) if len(sys.argv) > 3 else None
+          todo = pathlib.Path(sys.argv[4]) if len(sys.argv) > 4 else None
+          valid = None
+          if todo and todo.exists():
+              _L = [l for l in todo.read_text(encoding='utf-8').splitlines() if l.strip()]
+              if _L and not _L[0].split('\t')[0].isdigit():
+                  _L = _L[1:]
+              valid = {l.split('\t')[0] for l in _L}
+
+          existing = {}
+          order = []
+          if target and target.exists():
+              for line in target.read_text(encoding='utf-8').splitlines():
+                  if not line.strip():
+                      continue
+                  parts = line.split('\t')
+                  if not parts:
+                      continue
+                  key = parts[0]
+                  if key not in existing:
+                      order.append(key)
+                  existing[key] = line
+
+          added = updated = skipped = 0
+          for raw in sys.stdin:
+              line = raw.rstrip('\n').rstrip('\r')
+              if not line.strip():
+                  continue
+              if '\t' in line:
+                  parts = line.split('\t', want - 1)
+              else:
+                  for sep in ('｜', '|'):
+                      if sep in line:
+                          parts = line.split(sep, want - 1)
+                          break
+                  else:
+                      parts = line.split(None, want - 1)
+              parts = [p.strip().strip('"').strip("'") for p in parts]
+              if len(parts) < want:
+                  sys.stderr.write('行格式不足 %d 列，已跳过: %r\n' % (want, line))
+                  skipped += 1
+                  continue
+              if parts[0].isdigit() and pad:
+                  parts[0] = parts[0].zfill(pad)
+              if want == 3 and len(parts) >= 2:
+                  c = parts[1].replace('？', '?').upper()
+                  if c in ('A', 'B', '?'):
+                      parts[1] = c
+                  elif target is not None and 'ties_fill' in target.name:
+                      sys.stderr.write('第 2 列不是 A/B/? ,已跳过(看起来抄了别的内容): %r\n' % line)
+                      skipped += 1
+                      continue
+              parts[-1] = parts[-1].replace('|', ' ').replace('｜', ' ')
+              key = parts[0]
+              if valid is not None and key not in valid:
+                  sys.stderr.write('条号 %s 不在本次待办里,已跳过(请只用 show 出来的条号)\n' % key)
+                  skipped += 1
+                  continue
+              out = '\t'.join(parts)
+              if key in existing:
+                  existing[key] = out
+                  updated += 1
+              else:
+                  existing[key] = out
+                  order.append(key)
+                  added += 1
+
+          if target:
+              target.write_text('\n'.join(existing[k] for k in order) + ('\n' if order else ''), encoding='utf-8')
+          print('新增 %d 行，覆盖 %d 行，跳过 %d 行，文件共 %d 行' % (added, updated, skipped, len(order)))
+          PY
+          cat > ties_ref.tsv <<'TXT'
+          3	A
+          6	?
+          17	?
+          25	?
+          47	A
+          54	B
+          64	?
+          65	?
+          66	A
+          68	A
+          78	A
+          79	?
+          86	?
+          89	?
+          92	A
+          99	B
+          107	B
+          123	?
+          136	A
+          137	A
+          138	B
+          141	A
+          145	A
+          151	B
+          152	B
+          168	A
+          183	A
+          198	B
+          200	?
+          202	?
+          212	A
+          216	?
+          219	A
+          220	?
+          226	A
+          230	A
+          236	A
+          237	?
+          243	?
+          246	A
+          264	A
+          266	A
+          268	?
+          273	?
+          291	A
+          296	A
+          310	A
+          311	A
+          315	A
+          325	?
+          330	?
+          337	A
+          348	B
+          TXT
+          cat > prompt2.md <<'XMDX'
+          ## 2. ties(循环,每页 8 条)
+
+          目标:判完 ties_todo 里的所有平票块。
+
+          **循环**(重复,直到 progress 显示平票"全部填完"):
+          1. `progress`:平票若已"全部填完",结束循环,去做收尾;否则继续。
+          2. `show-ties next`:脚本自动给出第一份还没填完的页,不用自己数页号 N。
+          3. 逐条判断本页每一条(规则见下)。
+          4. 用 `fill-ties` 回填本页全部条号。
+          5. 回到第 1 步。
+
+          **收尾**:循环结束后执行 `bash /root/work/run.sh ties`,把统计原样贴给我,然后停下。
+          某页回填后 progress 数字没变,说明回填失败:把 fill-ties 的输出原样贴给我,不要跳过。
+
+          ### 每条的数据含义
+          - A = 底稿写法,B = 另一方写法。
+          - A 或 B 显示"(无)",意思是那一版认为这里没有这些词,应当删掉。这是正当选项,不是缺数据。
+          - pA、pB 是各版本里该写法的词概率。
+          - pd 列有内容(pd_counts 为 True)时,pd 是第三个独立证据;pd 列为空时,不要参考它,也不要把 pd 的写法写进字幕。
+          - context 里用 `|` 隔开上一句、本句、下一句。
+
+          ### 判断顺序(从①往下,一旦能定就停,不要再看后面的)
+          ① 搭配语法:哪个写法放进句子里语法通顺。
+          ② 问答衔接:看上一句问了什么,哪个写法接得上。
+          ③ 同段一致:前文已经出现过的用词优先。
+          ④ 证据独立性:一方同时有 turbo 和 q8 两个模型、另一方只有一个,选前者。同一模型的两个版本只算一份证据。pd 有内容时,pd 的写法算一份独立证据。
+          ⑤ 词概率:只有①–④都分不出来,且 pA 与 pB 相差至少 0.15 时,才能选概率高的。
+
+          补充两条:
+          - 某方概率再高,只要它在①里不通顺,就必须选通顺的那个。
+          - 灰区块(概率在 0.30–0.55)脚本分不出有没有这个词,必须读 context;注意这个词是不是被问句或上一句已经含了、有没有抢话或重叠。
+
+          ### choice 怎么填
+          - A:选底稿写法。
+          - B:选另一方写法。
+          - ?:①–⑤都分不出来,或各步结论矛盾。保留底稿并标橙红。
+          - 拿不准填 ?,不要硬选。但①–⑤任何一步能定,就不要填 ?。
+          - 逐条独立判断。不要因为前几条是 A,就把后面的也填 A;也不要因为怕错就全填 ?。
+
+          ### reason 怎么填
+          - 每条必填,包括 ? 的条。10–30 个字。
+          - 内容 = 起决定作用的步骤编号加一句依据。? 的条写明①–⑤为什么都分不出来。
+          - 依据只能来自①–⑤。不要写"避免冗余""语感""简洁""更自然"这类理由,也不要因为"想少插词"偏向 A。
+          - 空理由或少于 10 个字,脚本会报错。
+
+          格式示例(只看格式,内容每条都要自己写):
+          ```
+          cat <<'EOF' | bash /root/work/run.sh fill-ties
+          <条号>|A|①搭配语法:A的写法放进句中才通顺
+          <条号>|B|①–④分不出,⑤pB比pA高0.3
+          <条号>|?|①–④都分不出,概率差不足0.15
+          EOF
+          ```
+
+          ### 存疑块(uncertain,四版各不相同)
+          默认不填。只有各版都不通、上下文能推出明显更合理的写法时,才用 `fill-infer`(3 列:条号|写法|理由)。写法里的每个词必须出现在 base 或 others 里,否则脚本拒绝。
+
+          **本段到此结束:ties 收尾命令的输出贴出后立刻结束回复,不要做第 3 段。**
+          XMDX
+          cat > prompt4.md <<'XMDX'
+          ## 4. zh 翻译(循环,每页 10 条)
+
+          目标:译完 lines_todo 里的所有条。
+
+          **循环**(重复,直到 progress 显示翻译"全部填完"):
+          1. `progress`:翻译若已"全部填完",结束循环,去做收尾;否则继续。
+          2. `show-zh next`:脚本自动给出第一份还没填完的页,不用自己数页号 N。
+          3. 译本页每一条。
+          4. 用 `fill-zh` 回填本页全部条号。
+          5. 回到第 1 步。
+
+          **收尾**:循环结束后执行 `bash /root/work/run.sh zh`,把报告原样贴给我,然后停下。
+          某页回填后 progress 数字没变,说明回填失败:把 fill-zh 的输出原样贴给我,不要跳过。
+
+          ### 翻译规则
+          1. 逐条对应:每条 zh 只译自己的 en,不借用、不重复相邻条的译文。意思必须译全,不得为了字数省略内容。
+          2. 露骨内容直译,不弱化、不委婉、不添加:
+             - I'm gonna come → 我要射了 / 我要高潮了
+             - I could probably come soon → 我可能快射了
+             - put it all over your abs → 射在你的腹肌上
+             - get you wet → 弄湿你
+          3. 只有表示性高潮的 come 才译成"射/高潮"。come over、come onto the bed、come under 这类普通的"来",按正常意思译成"过来"等,不要写成"射"。
+          4. 全句任何位置都不得出现这些字串:"来了""去了""快来了""涂满""抹满""放进嘴里"。包括"出来了""过来了"这种把它们包在里面的写法,请换说法(如"露了出来""走过来")。
+          5. 人名保持英文(Jack、Julie、James),不译成"杰克""朱莉"。品牌名也保持英文。
+          6. 听写本身不通的词,按上下文译最合理的意思;实在听不清就写"（听不清）",不要编造,不要与英文意思相反。凡是你猜过意思的条,在最后回复里列出条号让我核对。
+          7. 字数按含标点计:
+             - ≤24 字:正常。
+             - 25–28 字:允许保留,但超过 24 字的条总数不得超过总条数的 5%。
+             - >28 字:必须改写得更简洁。
+             - 每个保留的超 24 字条,在最后回复里写明条号、英文原句、中文译文、压不下去的原因。
+          8. 不要改 en、flag、note 等字段。确有听写依据要改 en 的词,告诉我条号和依据,不要自己改。
+          9. 脚本已自动处理拼接处大小写与句末标点、"只是词序不同的替换"、"整句新增无原句",不要重复处理。
+
+          编号写 `1` 或 `001` 都行。格式示例(只看格式):
+          ```
+          cat <<'EOF' | bash /root/work/run.sh fill-zh
+          <条号>|<这一条的中文>
+          EOF
+          ```
+
+          **本段到此结束:zh 收尾命令的输出贴出后立刻结束回复,不要做第 5 段。**
+          XMDX
       - name: 抓取公开语料(40 句)
         working-directory: kit
         run: |
@@ -437,6 +1113,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.prep.outputs.matrix) }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: kit
@@ -448,21 +1125,43 @@ jobs:
         run: |
           pip install -q sacrebleu
           chmod +x llama-server
+      - name: 准备真实流水线(data/ 里的 5 个 JSON + sub_pipe + run.sh)
+        if: inputs.mode != 'quick'
+        run: |
+          ls data/*.json >/dev/null 2>&1 || { echo "仓库里没有 data/*.json:请把 5 个 JSON 和 sub_pipe_v27.py 上传到仓库的 data/ 文件夹"; exit 1; }
+          SP=$(ls data/sub_pipe_v*.py 2>/dev/null | head -1)
+          [ -n "$SP" ] || { echo "data/ 里没有 sub_pipe_v*.py"; exit 1; }
+          RW="$PWD/rw"; mkdir -p "$RW/task-1"
+          cp data/*.json "$RW/task-1/"; cp "$SP" "$RW/"; cp run.sh fill.py "$RW/"
+          sed -i "s#/root/work#$RW#g; s#sub_pipe_v27.py#$(basename "$SP")#g" "$RW/run.sh" "$RW/fill.py"
+          echo "json 数: $(ls "$RW"/task-1/*.json | wc -l)  脚本: $(basename "$SP")"
       - name: 测试 ${{ matrix.name }}
         env:
           NAME: ${{ matrix.name }}
           URL: ${{ matrix.url }}
           NOTHINK: ${{ inputs.disable_thinking }}
-        run: bash run_one.sh "$NAME" "$URL" "$NOTHINK"
+          MODE: ${{ inputs.mode }}
+        run: |
+          export RW="$PWD/rw"
+          bash run_one.sh "$NAME" "$URL" "$NOTHINK" "$MODE"
       - name: 结果汇总(显示在本次运行页面底部)
         if: always()
         run: |
           python3 report.py | tee -a result.txt
+          for f in out/*/real/pipeline_summary.txt; do [ -f "$f" ] && { echo; cat "$f"; } >> result.txt; done
           { echo '### llama.cpp commit '"$(cat llama_commit.txt)"; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: xlate-out-${{ matrix.name }}
           path: |
-            out/
+            out/*/meta.json
+            out/*/srv_tail.log
+            out/*/real.log
+            out/*/real/pipeline_summary.txt
+            out/*/real/pipeline.json
+            out/*/real/drive.log
+            out/*/translate.jsonl
+            out/*/tie.jsonl
+            out/*/tool.jsonl
             result.txt
