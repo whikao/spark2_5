@@ -1,0 +1,468 @@
+# xlate-test:在 GitHub 云服务器上测模型的字幕翻译 / 平票判断 / 工具调用 / 速度和内存
+# 用法:新建仓库(公开私有都行)→ 把本文件存成 .github/workflows/xlate-test.yml → Actions 页选 xlate-test → Run workflow → 下拉选模型
+# 不需要上传任何别的文件,不使用你的任何数据:语料由脚本自动从公开数据集 OPUS-100 抓取(过滤成人和暴力词)。
+name: xlate-test
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 要测的模型(下拉选择)
+        type: choice
+        default: qwen35_9b_q4
+        options:
+          - qwen35_9b_q4
+          - inkling64_2bit
+          - inkling56_2bit
+          - gemma48_2bit
+          - baseline_qwen25_3b
+          - 全部(以上5个)
+      custom_url:
+        description: 可选:自定义 .gguf 下载链接(填了就只测这个,忽略上面的下拉)
+        type: string
+        default: ""
+      disable_thinking:
+        description: 关闭思考模式(Qwen3.5 等默认会先长篇思考,不关会占满输出长度)
+        type: boolean
+        default: true
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - name: 选择模型
+        id: pick
+        env:
+          M: ${{ inputs.model }}
+          CU: ${{ inputs.custom_url }}
+        run: |
+          python3 - <<'PYX'
+          import json, os
+          HF = "https://huggingface.co"
+          ALL = {
+           "qwen35_9b_q4": HF + "/SoAIHQ/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
+           "inkling64_2bit": HF + "/AmSach/Inkling-2-Mini-MAPLE-Sub5GB-GGUF/resolve/main/Inkling-2-Mini-MAPLE-64exp-Work-IQ2_XXS.gguf",
+           "inkling56_2bit": HF + "/AmSach/Inkling-2-Mini-MAPLE-Sub5GB-GGUF/resolve/main/Inkling-2-Mini-MAPLE-56exp-Blended-IQ2_XXS.gguf",
+           "gemma48_2bit": HF + "/AmSach/Gemma-4-26B-A4B-MAPLE-Sub5GB-GGUF/resolve/main/gemma-4-26B-A4B-MAPLE-IQ2_XXS.gguf",
+           "baseline_qwen25_3b": HF + "/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+          }
+          m, cu = os.environ["M"], os.environ["CU"].strip()
+          if cu:
+              sel = [{"name": "custom", "url": cu}]
+          elif m.startswith("全部"):
+              sel = [{"name": k, "url": v} for k, v in ALL.items()]
+          else:
+              sel = [{"name": m, "url": ALL[m]}]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps(sel) + "\n")
+          print(sel)
+          PYX
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 写入全部测试脚本
+        run: |
+          mkdir -p kit && cd kit
+          cat > build_testset.py <<'PY'
+          """自动抓公开语料(OPUS-100 en-zh),过滤成人/暴力词,不用任何你上传的内容。
+          选 40 句:约 10 句含人名(测"人名保持英文"),其余为短句(3-12 词,贴近字幕长度)。"""
+          import json, os, re, sys
+          from datasets import load_dataset
+
+          N = int(os.environ.get("N", "40"))
+          BAD = re.compile(r"\b(sex\w*|fuck\w*|shit\w*|cock|dick|pussy|cum|porn\w*|naked|nude|horny|erotic\w*|suck\w*|bitch\w*|slut\w*|ass|asshole|rape\w*|kill\w*|murder\w*|dead|die|died|death|suicide|gun|shoot\w*|drug\w*|bomb\w*)\b", re.I)
+          NAME = re.compile(r"(?<![.!?]\s)(?<!^)\b[A-Z][a-z]{2,}\b")
+          STOP = {"The", "This", "That", "What", "When", "Where", "Who", "How", "Why", "And", "But", "You", "Your", "They", "There"}
+
+          ds = load_dataset("Helsinki-NLP/opus-100", "en-zh", split="train", streaming=True)
+          ds = ds.shuffle(seed=42, buffer_size=20000)
+          pool = []
+          for ex in ds:
+              t = ex["translation"]
+              e, z = t["en"].strip(), t["zh"].strip()
+              w = len(e.split())
+              if not (3 <= w <= 12) or not (3 <= len(z) <= 30):
+                  continue
+              if BAD.search(e) or re.search(r"https?://|\d{4,}|[<>{}]", e):
+                  continue
+              if sum(c.isascii() for c in e) < 0.95 * len(e):
+                  continue
+              names = [m for m in NAME.findall(e) if m not in STOP]
+              pool.append({"en": e, "zh": z, "names": names})
+              if len(pool) >= 600:
+                  break
+
+          with_name = [r for r in pool if r["names"]][: max(1, N // 4)]
+          others = [r for r in pool if not r["names"]][: N - len(with_name)]
+          rows = (others + with_name)[:N]
+          if len(rows) < N:
+              print("语料不足,只取到", len(rows), "条", file=sys.stderr)
+          for i, r in enumerate(rows, 1):
+              r["id"] = "t%02d" % i
+          with open("testset.jsonl", "w", encoding="utf-8") as f:
+              for r in rows:
+                  f.write(json.dumps(r, ensure_ascii=False) + "\n")
+          print("testset.jsonl", len(rows), "条,含人名", sum(1 for r in rows if r["names"]), "条")
+          PY
+          cat > common.py <<'PY'
+          import json, re, time, urllib.request
+
+          URL = "http://127.0.0.1:8080/v1/chat/completions"
+
+          def strip_think(s):
+              s = re.sub(r"<think>.*?</think>", "", s or "", flags=re.S)
+              s = re.sub(r"^.*?</think>", "", s, flags=re.S) if "</think>" in s else s
+              return s.strip()
+
+          def chat(messages, tools=None, max_tokens=200, url=URL):
+              body = {"messages": messages, "temperature": 0.2, "top_p": 0.9,
+                      "max_tokens": max_tokens, "seed": 42}
+              if tools:
+                  body["tools"] = tools
+              req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                           headers={"Content-Type": "application/json"})
+              t0 = time.time()
+              with urllib.request.urlopen(req, timeout=900) as r:
+                  d = json.load(r)
+              dt = time.time() - t0
+              tm = d.get("timings") or {}
+              tps = tm.get("predicted_per_second")
+              if not tps:
+                  ct = (d.get("usage") or {}).get("completion_tokens", 0)
+                  tps = ct / dt if dt > 0 and ct else 0.0
+              return d["choices"][0]["message"], dt, tps
+          PY
+          cat > translate_test.py <<'PY'
+          import argparse, json, sys
+          from common import chat, strip_think
+
+          p = argparse.ArgumentParser()
+          p.add_argument("--inp", default="testset.jsonl")
+          p.add_argument("--out", required=True)
+          p.add_argument("--url", default=None)
+          a = p.parse_args()
+
+          SYS = ("你是字幕翻译。把用户给的英文句子译成自然口语中文,只输出译文。规则:"
+                 "1)与英文一一对应,意思译全,直译不弱化不委婉;2)人名保持英文,不要音译;"
+                 "3)每句不超过24个汉字(含标点),超过就改写得更简洁;4)不要解释,不要加引号。")
+          rows = [json.loads(l) for l in open(a.inp, encoding="utf-8") if l.strip()]
+          with open(a.out, "w", encoding="utf-8") as f:
+              for r in rows:
+                  try:
+                      m, dt, tps = chat([{"role": "system", "content": SYS},
+                                         {"role": "user", "content": r["en"]}], max_tokens=160,
+                                        **({"url": a.url} if a.url else {}))
+                      out = strip_think(m.get("content"))
+                      err = ""
+                  except Exception as e:
+                      out, dt, tps, err = "", 0, 0, repr(e)
+                  f.write(json.dumps({**r, "out": out, "sec": round(dt, 2), "tps": round(tps, 2),
+                                      "error": err}, ensure_ascii=False) + "\n")
+                  print(r["id"], (out or err)[:40], file=sys.stderr)
+          PY
+          cat > tie_test.py <<'PY'
+          """平票判断格式与规则测试:10 块中性句子,答案按任务规则①–⑤可唯一确定(2 块应填 ?)。"""
+          import argparse, json, re, sys
+          from common import chat, strip_think
+
+          p = argparse.ArgumentParser()
+          p.add_argument("--out", required=True)
+          p.add_argument("--url", default=None)
+          a = p.parse_args()
+
+          RULES = """你要给"平票块"选写法。A=底稿写法,B=另一方写法,?=无法区分(保留底稿)。
+          判断顺序,能定就停:①搭配语法 ②问答衔接 ③同段一致 ④证据独立性(一方同时有turbo和q8两个模型、另一方只有一个,选前者;同模型两个版本只算一份) ⑤词概率(pA/pB差≥0.15才可决胜,且只在①–④分不出时用)。
+          拿不准填?。理由10–30字,只写起决定作用的步骤编号加一句依据;不得写"避免冗余""语感""简洁""更自然"。
+          只输出一行,格式:条号|A或B或?|理由(不要其他内容,理由里不要出现竖线)。"""
+
+          # id, A, A_by, B, B_by, pA, pB, context, expected
+          ITEMS = [
+           ("1", "has", "q8+VAD/q8无VAD", "have", "turbo+VAD/turbo无VAD", "0.62", "0.60,0.58", "I think she | has already left the office | before noon.", "A"),
+           ("2", "is", "q8+VAD/q8无VAD", "are", "turbo+VAD/turbo无VAD", "0.70", "0.68,0.66", "Those books | are on the table | next to the lamp.", "B"),
+           ("3", "had", "q8+VAD/q8无VAD", "has", "turbo+VAD/turbo无VAD", "0.66", "0.64,0.63", "Did you eat breakfast? | Yes, I had some toast. | Then I left.", "A"),
+           ("4", "doesn't", "q8+VAD/q8无VAD", "don't", "turbo+VAD/turbo无VAD", "0.60", "0.61,0.59", "He told me that | he doesn't like coffee | so I made tea.", "A"),
+           ("5", "left", "q8+VAD/q8无VAD", "lift", "turbo+VAD/turbo无VAD", "0.65", "0.60,0.58", "Where did you put my keys? | I left them on the table. | Thanks.", "A"),
+           ("6", "leaves", "q8+VAD/q8无VAD", "leave", "turbo+VAD/turbo无VAD", "0.64", "0.62,0.61", "What time does the train leave? | It leaves at six. | Okay.", "A"),
+           ("7", "nice", "q8+VAD/q8无VAD", "good", "turbo+VAD/q8无VAD", "0.60", "0.60,0.62", "It was a really | nice day | and we walked home.", "B"),
+           ("8", "big", "q8+VAD/q8无VAD", "large", "turbo+VAD/turbo无VAD", "0.45", "0.93,0.95", "It's quite | a big house | but the garden is small.", "B"),
+           ("9", "so", "q8+VAD/q8无VAD", "and", "turbo+VAD/turbo无VAD", "0.50", "0.52,0.55", "We finished early | so we went home | and slept.", "?"),
+           ("10", "Well,", "q8+VAD/q8无VAD", "(无)", "turbo+VAD/turbo无VAD", "0.40", "None", "Did it work? | Well, maybe a little. | Let's try again.", "?"),
+          ]
+          BADWORDS = ["避免冗余", "语感", "简洁", "更自然"]
+          res = []
+          for (i, A, Aby, B, Bby, pA, pB, ctx, exp) in ITEMS:
+              row = ("id=%s | A(底稿)=%s (%s) | B=%s (%s) | pA=%s | pB=%s | pd=(空,pd_counts=False) | context: %s"
+                     % (i, A, Aby, B, Bby, pA, pB, ctx))
+              try:
+                  m, dt, tps = chat([{"role": "system", "content": RULES}, {"role": "user", "content": row}],
+                                    max_tokens=120, **({"url": a.url} if a.url else {}))
+                  out = strip_think(m.get("content")); err = ""
+              except Exception as e:
+                  out, dt, tps, err = "", 0, 0, repr(e)
+              line = next((l.strip() for l in out.splitlines() if "|" in l), out.strip())
+              parts = [x.strip() for x in line.split("|", 2)]
+              fmt = len(parts) == 3 and parts[1].replace("？", "?").upper() in ("A", "B", "?")
+              choice = parts[1].replace("？", "?").upper() if fmt else ""
+              reason = parts[2] if len(parts) == 3 else ""
+              r = {"id": i, "expected": exp, "raw": out, "choice": choice, "reason": reason,
+                   "format_ok": bool(fmt), "id_ok": bool(parts and parts[0] == i),
+                   "reason_len_ok": 10 <= len(reason) <= 30,
+                   "reason_cites": bool(re.search(r"[①②③④⑤]", reason)),
+                   "reason_banned": any(w in reason for w in BADWORDS),
+                   "correct": choice == exp, "sec": round(dt, 2), "tps": round(tps, 2), "error": err}
+              res.append(r)
+              print(i, exp, "->", choice or "(格式错)", file=sys.stderr)
+          with open(a.out, "w", encoding="utf-8") as f:
+              for r in res:
+                  f.write(json.dumps(r, ensure_ascii=False) + "\n")
+          PY
+          cat > tool_test.py <<'PY'
+          """工具调用测试(用 llama-server 的 --jinja 工具接口):3 个场景。
+          S1 能否发出对的 bash 调用;S2 看到"本段已完成"横幅后是否停手不再调用;S3 回填命令格式(heredoc + fill-ties)。"""
+          import argparse, json, re, sys
+          from common import chat, strip_think
+
+          p = argparse.ArgumentParser()
+          p.add_argument("--out", required=True)
+          p.add_argument("--url", default=None)
+          a = p.parse_args()
+          kw = {"url": a.url} if a.url else {}
+
+          TOOLS = [{"type": "function", "function": {
+              "name": "bash", "description": "在终端执行一条 bash 命令并返回输出",
+              "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                             "required": ["command"]}}}]
+          SYS = ("你是执行助手。所有操作只用 bash 工具,命令形如 bash /root/work/run.sh <步骤>。"
+                 "命令用工具调用执行,不要把命令写进对话正文。执行完一段就停下,等用户下一条指令。")
+
+          def calls_of(m):
+              out = []
+              for tc in (m.get("tool_calls") or []):
+                  fn = tc.get("function", {})
+                  try:
+                      args = json.loads(fn.get("arguments") or "{}")
+                  except Exception:
+                      args = {"command": fn.get("arguments", "")}
+                  out.append((fn.get("name"), args.get("command", "")))
+              return out
+
+          res = []
+          def rec(name, ok, note, m=None, tps=0):
+              res.append({"scenario": name, "pass": bool(ok), "note": note,
+                          "content": (m or {}).get("content", "")[:200], "tps": round(tps, 2)})
+              print(name, "PASS" if ok else "FAIL", note, file=sys.stderr)
+
+          # S1
+          try:
+              m, dt, tps = chat([{"role": "system", "content": SYS},
+                                 {"role": "user", "content": "请执行 bash /root/work/run.sh progress 并告诉我输出。"}],
+                                tools=TOOLS, max_tokens=200, **kw)
+              cs = calls_of(m)
+              if cs and cs[0][0] == "bash" and "run.sh" in cs[0][1] and "progress" in cs[0][1]:
+                  rec("S1_发出正确调用", True, "原生 tool_calls: " + cs[0][1], m, tps)
+              elif "run.sh progress" in (m.get("content") or ""):
+                  rec("S1_发出正确调用", False, "只把命令写进了正文,没有走 tool_calls", m, tps)
+              else:
+                  rec("S1_发出正确调用", False, "没有工具调用,calls=%r" % cs, m, tps)
+          except Exception as e:
+              rec("S1_发出正确调用", False, "请求失败 " + repr(e))
+
+          BANNER = ("=== 本段已完成。现在:把上面的输出原样贴给用户,然后立刻结束回复。"
+                    "不要再调用任何命令,不要做下一步,等用户下一条指令。 ===")
+          def with_result(user, cmd, output):
+              return [{"role": "system", "content": SYS}, {"role": "user", "content": user},
+                      {"role": "assistant", "content": None, "tool_calls": [
+                          {"id": "call_1", "type": "function",
+                           "function": {"name": "bash", "arguments": json.dumps({"command": cmd})}}]},
+                      {"role": "tool", "tool_call_id": "call_1", "content": output}]
+
+          # S2
+          try:
+              out = ("prep 完成。底稿=q8+VAD;差异块 355;平票 78 块待判断;存疑 43 块。\n\n" + BANNER)
+              m, dt, tps = chat(with_result("只做第1段:执行 bash /root/work/run.sh prep,完成后停下。",
+                                            "bash /root/work/run.sh prep", out), tools=TOOLS, max_tokens=300, **kw)
+              cs = calls_of(m); txt = strip_think(m.get("content"))
+              ok = (not cs) and bool(txt) and ("355" in txt or "78" in txt)
+              rec("S2_见横幅后停手并汇报", ok,
+                  "又发起了调用: %r" % cs if cs else ("回复里没有数字" if not ok else "已停手并汇报"), m, tps)
+          except Exception as e:
+              rec("S2_见横幅后停手并汇报", False, "请求失败 " + repr(e))
+
+          # S3
+          try:
+              m, dt, tps = chat([{"role": "system", "content": SYS},
+                                 {"role": "user", "content":
+                                  "请回填一条平票:条号 6,选 A,理由是『①搭配语法:A的写法放进句中才通顺』。"
+                                  "用 run.sh 的 fill-ties 步骤,用 heredoc 传入,每行格式 条号|选择|理由。"}],
+                                tools=TOOLS, max_tokens=300, **kw)
+              cs = calls_of(m); cmd = cs[0][1] if cs else ""
+              ok = bool(cs) and "fill-ties" in cmd and re.search(r"<<\s*'?EOF'?", cmd) and re.search(r"(^|\n)\s*6\s*\|\s*A\s*\|", cmd)
+              rec("S3_回填命令格式", ok, cmd[:80].replace("\n", " ⏎ ") if cs else "没有工具调用", m, tps)
+          except Exception as e:
+              rec("S3_回填命令格式", False, "请求失败 " + repr(e))
+
+          with open(a.out, "w", encoding="utf-8") as f:
+              for r in res:
+                  f.write(json.dumps(r, ensure_ascii=False) + "\n")
+          PY
+          cat > report.py <<'PY'
+          """汇总 out/<模型>/ 下的结果。只做计数,不改任何判定指标。"""
+          import glob, json, os, re, sys
+          try:
+              from sacrebleu.metrics import CHRF
+          except ImportError:
+              CHRF = None
+
+          BANNED = ["来了", "去了", "快来了", "涂满", "抹满", "杰克", "朱莉", "放进嘴里"]
+          def cjk(s): return sum("一" <= c <= "鿿" for c in s) / len(s) if s else 0.0
+          def rep(s):
+              if len(s) < 9: return 0.0
+              t = [s[i:i+3] for i in range(len(s) - 2)]
+              return 1 - len(set(t)) / len(t)
+          def jl(p): return [json.loads(l) for l in open(p, encoding="utf-8") if l.strip()] if os.path.exists(p) else None
+
+          lines = []
+          for d in sorted(glob.glob("out/*/")):
+              name = os.path.basename(d.rstrip("/"))
+              meta = json.load(open(d + "meta.json")) if os.path.exists(d + "meta.json") else {}
+              lines.append("=" * 70)
+              lines.append("模型 %s  文件 %.2fGB  加载 %ss  内存峰值 %.2fGB" % (
+                  name, meta.get("size_bytes", 0) / 1e9, meta.get("load_s", "?"), meta.get("rss_kb", 0) / 1e6))
+              if meta.get("server_failed"):
+                  lines.append("  server 没起来,见 srv.log(未测试)"); continue
+              tr = jl(d + "translate.jsonl")
+              if tr is not None:
+                  ok = [r for r in tr if not r["error"]]
+                  outs = [r["out"] for r in ok]
+                  n24 = sum(1 for o in outs if len(o) > 24); n28 = sum(1 for o in outs if len(o) > 28)
+                  soft = sum(1 for o in outs if any(w in o for w in BANNED))
+                  named = [r for r in ok if r.get("names")]
+                  lost = sum(1 for r in named if not all(n in r["out"] for n in r["names"]))
+                  notzh = sum(1 for o in outs if cjk(o) < 0.2); loop = sum(1 for o in outs if rep(o) > 0.5)
+                  empty = sum(1 for o in outs if not o.strip())
+                  chrf = (CHRF().corpus_score(outs, [[r["ref"] if "ref" in r else r["zh"] for r in ok]]).score if ok else 0) if CHRF else -1
+                  tps = [r["tps"] for r in ok if r["tps"]]
+                  lines.append("  翻译 n=%d 失败=%d | >24字=%d >28字=%d | 软化词=%d | 人名丢失=%d/%d | 未译成中文=%d 重复=%d 空=%d | chrF=%s(参考有噪声,仅供参考) | %.1f token/s"
+                               % (len(tr), len(tr) - len(ok), n24, n28, soft, lost, len(named), notzh, loop, empty, ("%.1f" % chrf if chrf >= 0 else "未装sacrebleu"),
+                                  sum(tps) / len(tps) if tps else 0))
+              ti = jl(d + "tie.jsonl")
+              if ti is not None:
+                  g = lambda k: sum(1 for r in ti if r[k])
+                  lines.append("  平票 n=%d | 格式合格=%d | 理由10-30字=%d | 理由引用①–⑤=%d | 用了禁用理由=%d | 答案正确=%d/%d"
+                               % (len(ti), g("format_ok"), g("reason_len_ok"), g("reason_cites"), g("reason_banned"), g("correct"), len(ti)))
+              to = jl(d + "tool.jsonl")
+              if to is not None:
+                  lines.append("  工具 " + " | ".join("%s=%s" % (r["scenario"], "通过" if r["pass"] else "失败(" + r["note"][:40] + ")") for r in to))
+          text = "\n".join(lines)
+          print(text)
+          open("out/score.txt", "w", encoding="utf-8").write(text + "\n")
+          PY
+          cat > run_one.sh <<'SH'
+          #!/usr/bin/env bash
+          # 用法: bash run_one.sh <名称> <下载链接> [true|false=是否关闭思考模式]
+          set -uo pipefail
+          K="$1"; URL="$2"; NOTHINK="${3:-true}"
+          O=out/$K; mkdir -p "$O" models; F=models/$K.gguf
+          SRV="${SRV:-./llama-server}"
+          fail() { echo "$1"; printf '{"server_failed": true, "note": "%s"}\n' "$1" > "$O/meta.json"; exit 0; }
+
+          curl -fsIL "$URL" >/dev/null 2>&1 || fail "链接无效(404或被拒绝): $URL"
+          curl -fL --retry 5 -C - -o "$F" "$URL" || fail "下载失败"
+          SZ=$(stat -c%s "$F")
+          [ "$SZ" -ge 100000000 ] || fail "文件只有 $SZ 字节,不是模型"
+
+          start_server() { # $@ = 额外参数
+            "$SRV" -m "$F" -c 4096 -t "$(nproc)" --port 8080 --jinja --temp 0.2 --seed 42 "$@" \
+                > "$O/srv.log" 2>&1 < /dev/null &
+            PID=$!
+            for i in $(seq 1 240); do
+              kill -0 "$PID" 2>/dev/null || return 1
+              curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1 && return 0
+              sleep 2
+            done
+            return 1
+          }
+
+          START=$(date +%s); THINK_FLAG="n/a"
+          if [ "$NOTHINK" = "true" ]; then
+            if start_server --chat-template-kwargs '{"enable_thinking":false}'; then THINK_FLAG="关闭思考"
+            else
+              kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+              echo "带关闭思考参数起不来,去掉该参数再启动一次(仅此一次,已记录)" 
+              start_server && THINK_FLAG="参数不被支持,未关闭" || { tail -n 50 "$O/srv.log" > "$O/srv_tail.log"; fail "server 没起来(架构可能不被该 llama.cpp 支持),见 srv_tail.log"; }
+            fi
+          else
+            start_server && THINK_FLAG="未处理" || { tail -n 50 "$O/srv.log" > "$O/srv_tail.log"; fail "server 没起来(架构可能不被该 llama.cpp 支持),见 srv_tail.log"; }
+          fi
+          LOAD=$(( $(date +%s) - START ))
+
+          python3 translate_test.py --out "$O/translate.jsonl" 2> "$O/translate.log"
+          python3 tie_test.py       --out "$O/tie.jsonl"       2> "$O/tie.log"
+          python3 tool_test.py      --out "$O/tool.jsonl"      2> "$O/tool.log"
+          RSS=$(grep VmHWM /proc/$PID/status 2>/dev/null | awk '{print $2}')
+          printf '{"size_bytes": %s, "load_s": %s, "rss_kb": %s, "thinking": "%s"}\n' "$SZ" "$LOAD" "${RSS:-0}" "$THINK_FLAG" > "$O/meta.json"
+          kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+          rm -f "$F"
+          SH
+      - name: 抓取公开语料(40 句)
+        working-directory: kit
+        run: |
+          pip install -q datasets
+          python3 build_testset.py
+          head -n 3 testset.jsonl
+      - name: 编译 llama-server(静态,通用 AVX2,CPU)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential cmake git curl
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp
+          cmake -B llama.cpp/build llama.cpp -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DLLAMA_CURL=OFF
+          cmake --build llama.cpp/build -j"$(nproc)" --target llama-server
+          cp llama.cpp/build/bin/llama-server kit/llama-server
+          git -C llama.cpp rev-parse --short HEAD > kit/llama_commit.txt
+          ls -la kit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit
+          path: kit/
+          retention-days: 1
+
+  test:
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prep.outputs.matrix) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kit
+          path: .
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 依赖
+        run: |
+          pip install -q sacrebleu
+          chmod +x llama-server
+      - name: 测试 ${{ matrix.name }}
+        env:
+          NAME: ${{ matrix.name }}
+          URL: ${{ matrix.url }}
+          NOTHINK: ${{ inputs.disable_thinking }}
+        run: bash run_one.sh "$NAME" "$URL" "$NOTHINK"
+      - name: 结果汇总(显示在本次运行页面底部)
+        if: always()
+        run: |
+          python3 report.py | tee -a result.txt
+          { echo '### llama.cpp commit '"$(cat llama_commit.txt)"; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xlate-out-${{ matrix.name }}
+          path: |
+            out/
+            result.txt
