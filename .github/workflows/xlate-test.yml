@@ -41,9 +41,9 @@ on:
           - low
           - high
       save_outputs:
-        description: 把平票回填、译文、ASS、报告也存进 artifact(注意:仓库公开则任何人可下载)
+        description: 把平票回填、全部译文、ASS、报告、模型原始回复也存进 artifact(注意:仓库公开则任何人可下载)
         type: boolean
-        default: false
+        default: true
 
 jobs:
   prep:
@@ -388,7 +388,8 @@ jobs:
           K="$1"; URL="$2"; THINK="${3:-off}"; MODE="${4:-quick}"
           O=out/$K; mkdir -p "$O" models; F=models/$K.gguf
           SRV="${SRV:-./llama-server}"
-          fail() { echo "$1"; printf '{"server_failed": true, "note": "%s"}\n' "$1" > "$O/meta.json"; exit 0; }
+          printf '名称: %s\n链接: %s\n思考档位: %s\n模式: %s\n' "$K" "$URL" "$THINK" "$MODE" > "$O/MODEL.txt"
+          fail() { echo "$1"; printf '{"server_failed": true, "note": "%s", "url": "%s"}\n' "$1" "$URL" > "$O/meta.json"; echo "结果: 失败 - $1" >> "$O/MODEL.txt"; exit 0; }
 
           curl -fsIL "$URL" >/dev/null 2>&1 || fail "链接无效(404或被拒绝): $URL"
           curl -fL --retry 5 -C - -o "$F" "$URL" || fail "下载失败"
@@ -435,7 +436,8 @@ jobs:
             python3 drive.py --out "$O/real" 2> "$O/real.log" || echo "drive.py 异常退出,见 real.log"
           fi
           RSS=$(grep VmHWM /proc/$PID/status 2>/dev/null | awk '{print $2}')
-          printf '{"size_bytes": %s, "load_s": %s, "rss_kb": %s, "thinking": "%s"}\n' "$SZ" "$LOAD" "${RSS:-0}" "$THINK_FLAG" > "$O/meta.json"
+          printf '{"size_bytes": %s, "load_s": %s, "rss_kb": %s, "thinking": "%s", "url": "%s"}\n' "$SZ" "$LOAD" "${RSS:-0}" "$THINK_FLAG" "$URL" > "$O/meta.json"
+          echo "文件大小: $SZ 字节;内存峰值: ${RSS:-0} KB;思考: $THINK_FLAG" >> "$O/MODEL.txt"
           kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
           rm -f "$F"
           SH
@@ -453,7 +455,7 @@ jobs:
           a = ap.parse_args()
           RW = os.environ["RW"]
           MAXTOK = int(os.environ.get("MAXTOK", "900"))
-          SAVE = os.environ.get("SAVE", "0") == "1"
+          SAVE = os.environ.get("SAVE", "1") == "1"
           os.makedirs(a.out, exist_ok=True)
           LOG = open(a.out + "/drive.log", "w", encoding="utf-8")
           kw = {"url": a.url} if a.url else {}
@@ -479,10 +481,15 @@ jobs:
           M = {"tps": [], "sec": {}}
           T0 = time.time()
 
+          RAW = open(a.out + "/raw.jsonl", "a", encoding="utf-8")
           def ask(prompt, max_tokens):
               try:
                   m, dt, tps = chat([{"role": "user", "content": prompt}], max_tokens=max_tokens, **kw)
                   if tps: M["tps"].append(tps)
+                  try:
+                      RAW.write(json.dumps({"prompt_head": prompt[:300], "prompt_len": len(prompt), "sec": round(dt, 1), "tps": tps,
+                                            "content": m.get("content"), "reasoning": m.get("reasoning_content")}, ensure_ascii=False) + "\n"); RAW.flush()
+                  except Exception: pass
                   return strip_think(m.get("content"))
               except Exception as e:
                   say("请求失败", repr(e)); return ""
@@ -1227,6 +1234,7 @@ jobs:
       - name: 结果汇总(显示在本次运行页面底部)
         if: always()
         run: |
+          echo "模型链接: ${{ matrix.url }}  | 思考档位: ${{ inputs.thinking }}" >> result.txt
           python3 report.py | tee -a result.txt
           for f in out/*/real/pipeline_summary.txt; do [ -f "$f" ] && { echo; cat "$f"; } >> result.txt; done
           { echo '### llama.cpp commit '"$(cat llama_commit.txt)"; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -1236,6 +1244,8 @@ jobs:
           name: xlate-out-${{ matrix.name }}
           path: |
             out/*/meta.json
+            out/*/MODEL.txt
+            out/*/real/raw.jsonl
             out/*/srv_tail.log
             out/*/real.log
             out/*/real/pipeline_summary.txt
