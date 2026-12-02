@@ -1,0 +1,523 @@
+# NeMo-Speech.cpp Android CPU + Hexagon (diarization) — v19
+#
+# 与 v18 的差异（每条对应 nemo-hexagon-review.md 的一节）：
+#   1.1  不再 export GGML_HEXAGON_ARCH（写死 81 会同时改 skel 选择、DMA64 开关、
+#        VTCM 预算；交给 htpdrv_get_arch() 自检）。
+#   1.1  skel 列表补齐上游全部 5 个（v73 v75 v79 v81 v85），由输入控制。
+#   1.2  bin/nemo-speech 改成 wrapper，真 ELF 放 libexec/，任何调用路径都带默认 env。
+#   2.1  skel 构建失败硬退出（不再 || echo）。
+#   2.2  顺序改为：skel -> 主构建 -> install -> 校验。
+#   2.3  包里带 scripts/selftest.sh：--device cpu 基线 vs --device auto，不一致即失败。
+#   2.4  只有全部校验通过才 publish。
+#   2.5  默认保留 llama.cpp pin；只有显式给 llama_ref 才覆盖。
+#   2.6  用 NEMO_SPEECH_CLI_HEXAGON 正解取代 -DNEMO_SPEECH_CLI_VULKAN=1（带回退）。
+#   2.7  PREBUILT_LIB_DIR 跟随上游 toolv21 命名，并做成输入。
+#   2.8  不再设置已废弃的 GGML_HEXAGON_NDEV。
+#   2.9  timeout-minutes / concurrency / sentencepiece 缓存。
+#   2.10 changelog 不再塞进 YAML。
+#
+# v20（在 v19 基础上加一条真正的根因修复，见 nemo-hexagon-review.md 第 1.0/1.5 节）：
+#   实测矩阵（SM8850/v81）证明：默认 NPU 崩在 ops.cpp:9395，排除单个算子后要么 SIGSEGV，
+#   而 OPFILTER='.*' 直接报 "pre-allocated tensor (head.single_hidden_to_spks.weight)
+#   in a buffer (HTP0) that cannot run the operation (NONE)"。
+#   根因：BackendManager 把权重压进 HTP0 设备缓冲，于是 Hexagon 不认领的 op 没有合法的 CPU 回退。
+#   修法：权重改用设备的 host-visible buffer（ggml_backend_dev_host_buffer_type），
+#        NPU 仍按 op 取用，CPU 回退也合法。
+#   另：default_device 输入控制 wrapper 里 diarize 的默认设备（默认 cpu = 一定能出结果）。
+#
+# ⚠ 编辑注意：run: | 块里的每一行都必须与块缩进（10 空格）严格对齐。
+#   多缩进 2 格不会报错，但会给 heredoc 内容加上前导空格，进而让 PYEOF/WRAP/SELFTEST
+#   这些终止符失效（heredoc 终止符必须在行首）。
+
+name: Build NeMo-Speech.cpp Android CPU + Hexagon (diarization)
+
+on:
+  workflow_dispatch:
+    inputs:
+      llama_ref:
+        description: "llama.cpp 覆盖版本（留空=用 NeMo-Speech.cpp 的 pin；填 master 才试最新）"
+        required: false
+        default: ""
+      skels:
+        description: "要构建的 HTP skel（空格分隔）"
+        required: false
+        default: "v73 v75 v79 v81 v85"
+      opfilter:
+        description: "默认 GGML_HEXAGON_OPFILTER（正则，全匹配，黑名单）"
+        required: false
+        default: "ROPE"
+      prebuilt_lib_dir:
+        description: "PREBUILT_LIB_DIR 占位值（跟随上游 toolv21 命名）"
+        required: false
+        default: "toolv21_v81"
+      default_device:
+        description: "wrapper 里 diarize 的默认设备（cpu=保证出结果，auto=Hexagon 实验）"
+        required: false
+        default: "cpu"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nemo-speech-hexagon-phone
+  cancel-in-progress: false
+
+env:
+  PACKAGE_FILE: nemo-speech-android-hexagon-diar-phone.tar.gz
+  RELEASE_TAG: nemo-speech-android-hexagon-diar-phone-latest
+  SP_COMMIT: 31646a467d2051eb904e0b45de3a73e91fe1c1e3
+  SKELS: ${{ inputs.skels }}
+  HEXAGON_OPFILTER: ${{ inputs.opfilter }}
+  PREBUILT_LIB_DIR_IN: ${{ inputs.prebuilt_lib_dir }}
+  DEFAULT_DEVICE: ${{ inputs.default_device }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout NeMo-Speech.cpp (with llama.cpp submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/NeMo-Speech.cpp
+          ref: main
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Record upstream commits (pinned)
+        run: |
+          echo "NEMO_SPEECH_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "LLAMA_CPP_PINNED_SHA=$(git -C llama.cpp rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "LLAMA_CPP_SHA=$(git -C llama.cpp rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      # 只有显式给了 llama_ref 才离开 pin：46 个 patch 是对着 pin 写的，
+      # cmake/llama_cpp.cmake 用 git apply（非 3-way），不匹配即 FATAL_ERROR。
+      - name: Optionally override llama.cpp pin
+        if: ${{ inputs.llama_ref != '' }}
+        run: |
+          set -euo pipefail
+          ref="${{ inputs.llama_ref }}"
+          echo "::warning::overriding llama.cpp pin with '$ref' — the patch series may not apply"
+          cd llama.cpp
+          git fetch origin "$ref" --depth 1
+          git checkout --detach FETCH_HEAD
+          cd ..
+          echo "LLAMA_CPP_SHA=$(git -C llama.cpp rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Cache static SentencePiece
+        uses: actions/cache@v4
+        with:
+          path: |
+            .deps/sentencepiece
+            .deps/sentencepiece-build/source
+          key: sentencepiece-${{ env.SP_COMMIT }}-arm64-android28
+
+      - name: Build Android CPU + Hexagon (diarization only)
+        run: |
+          docker run --rm \
+          --platform linux/amd64 \
+          -u "$(id -u):$(id -g)" \
+          -e SKELS \
+          -e HEXAGON_OPFILTER \
+          -e PREBUILT_LIB_DIR_IN \
+          -e DEFAULT_DEVICE \
+          -e SP_COMMIT \
+          -v "$GITHUB_WORKSPACE:/workspace" \
+          ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+          bash -lc '
+          set -euo pipefail
+          cd /workspace
+
+          echo "=== Toolchain environment ==="
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+          echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+          echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+          echo "SKELS=$SKELS"
+          echo "HEXAGON_OPFILTER=$HEXAGON_OPFILTER"
+          test -n "$SKELS"
+
+          rm -rf build-hexagon pkg-hexagon
+
+          echo "=== Cross-compile static SentencePiece (arm64-v8a, cached) ==="
+          SP_SRC=/workspace/.deps/sentencepiece-build/source
+          SP_BUILD=/workspace/.deps/sentencepiece-build/build
+          SP_PREFIX=/workspace/.deps/sentencepiece
+          if [ -f "$SP_PREFIX/lib/libsentencepiece.a" ]; then
+          echo "SentencePiece: cached, skipping"
+          else
+          if [ ! -d "$SP_SRC/.git" ]; then
+          git clone --filter=blob:none --no-checkout https://github.com/google/sentencepiece.git "$SP_SRC"
+          fi
+          git -C "$SP_SRC" fetch --depth 1 origin "$SP_COMMIT"
+          git -C "$SP_SRC" checkout --quiet "$SP_COMMIT"
+          cmake -G Ninja -S "$SP_SRC" -B "$SP_BUILD" \
+          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+          -DANDROID_ABI=arm64-v8a \
+          -DANDROID_PLATFORM=android-28 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DSPM_BUILD_TEST=OFF \
+          -DSPM_ENABLE_SHARED=OFF \
+          -DSPM_ENABLE_TCMALLOC=OFF
+          cmake --build "$SP_BUILD" --target sentencepiece-static --parallel 2
+          install -d "$SP_PREFIX/lib" "$SP_PREFIX/include"
+          install -m 0644 "$SP_BUILD/src/libsentencepiece.a" "$SP_PREFIX/lib/libsentencepiece.a"
+          install -m 0644 "$SP_SRC/src/sentencepiece_processor.h" "$SP_PREFIX/include/sentencepiece_processor.h"
+          fi
+
+          # CLI 设备门：上游 default_gpu_index() 只认 CUDA/METAL/VULKAN。
+          # 正解是补两条 15 行改动；锚点找不到时回退到 v18 的 VULKAN define，并把副作用喊出来。
+          echo "=== Patch CLI device gate for Hexagon ==="
+          set +e
+          python3 - <<"PYEOF"
+          import pathlib, sys
+          util = pathlib.Path("app/cli_util.cpp")
+          cmak = pathlib.Path("app/CMakeLists.txt")
+          su = util.read_text()
+          sc = cmak.read_text()
+          if "NEMO_SPEECH_CLI_HEXAGON" not in su:
+              anchor = "defined(NEMO_SPEECH_CLI_VULKAN)"
+              i = su.find(anchor)
+              if i < 0:
+                  sys.exit(3)
+              repl = "defined(NEMO_SPEECH_CLI_VULKAN) || \\\n    defined(NEMO_SPEECH_CLI_HEXAGON)"
+              su = su[:i] + repl + su[i + len(anchor):]
+              util.write_text(su)
+          if "NEMO_SPEECH_CLI_HEXAGON" not in sc:
+              anchor = "if(NEMO_SPEECH_WITH_FLASHLIGHT)"
+              i = sc.find(anchor)
+              if i < 0:
+                  sys.exit(3)
+              block = "if(GGML_HEXAGON)\n    target_compile_definitions(nemo_speech_cli PRIVATE NEMO_SPEECH_CLI_HEXAGON=1)\nendif()\n\n"
+              sc = sc[:i] + block + sc[i:]
+              cmak.write_text(sc)
+          print("cli device gate patched (NEMO_SPEECH_CLI_HEXAGON)")
+          PYEOF
+          PATCH_RC=$?
+          set -e
+          CLI_HEX_FLAGS=""
+          if [ "$PATCH_RC" -ne 0 ]; then
+          echo "WARNING: anchors not found, falling back to -DNEMO_SPEECH_CLI_VULKAN=1"
+          echo "WARNING: side effects: --device vulkan stops erroring, doctor reports Vulkan"
+          CLI_HEX_FLAGS="-DNEMO_SPEECH_CLI_VULKAN=1"
+          fi
+
+          case "${DEFAULT_DEVICE:-cpu}" in
+          cpu|auto) ;;
+          *) echo "ERROR: default_device 只能是 cpu 或 auto"; exit 1 ;;
+          esac
+          case "$HEXAGON_OPFILTER" in
+          */*) echo "ERROR: opfilter 里不能有斜杠"; exit 1 ;;
+          esac
+
+          # 权重放置：device buffer 把所有 consumer op 钉死在 NPU 上，Hexagon 一旦不认领
+          # （VTCM 预算 / OPFILTER），CPU 回退就是断言、段错误或静默错结果。
+          # 换成 host-visible buffer 后权重落在 host/CPU 内存，NPU 按 op 取用。
+          echo "=== Patch weight placement: prefer host buffer type ==="
+          python3 - <<"PYEOF"
+          import pathlib, sys
+          p = pathlib.Path("src/runtime/ggml/backend.cpp")
+          s = p.read_text()
+          if "ggml_backend_dev_host_buffer_type" not in s:
+              o1 = ("        auto* buft = ggml_backend_dev_buffer_type(dev);\n"
+                    "        if (buft) {\n"
+                    "            buft_list.emplace_back(dev, buft);\n"
+                    "        }")
+              n1 = ("        auto* buft = ggml_backend_dev_host_buffer_type(dev);\n"
+                    "        if (!buft) {\n"
+                    "            buft = ggml_backend_dev_buffer_type(dev);\n"
+                    "        }\n"
+                    "        if (buft) {\n"
+                    "            buft_list.emplace_back(dev, buft);\n"
+                    "        }")
+              o2 = ("                    auto* buft = ggml_backend_dev_buffer_type(dev);\n"
+                    "                    if (buft) {\n"
+                    "                        buft_list.emplace_back(dev, buft);\n"
+                    "                    }")
+              n2 = ("                    auto* buft = ggml_backend_dev_host_buffer_type(dev);\n"
+                    "                    if (!buft) {\n"
+                    "                        buft = ggml_backend_dev_buffer_type(dev);\n"
+                    "                    }\n"
+                    "                    if (buft) {\n"
+                    "                        buft_list.emplace_back(dev, buft);\n"
+                    "                    }")
+              if s.count(o1) != 1 or s.count(o2) != 1:
+                  sys.exit(3)
+              s = s.replace(o1, n1).replace(o2, n2)
+              p.write_text(s)
+          print("weight placement patched (host buffer type)")
+          PYEOF
+          grep -q "ggml_backend_dev_host_buffer_type" src/runtime/ggml/backend.cpp
+
+          echo "=== Configure: CPU + Hexagon, diarization-only ==="
+          cmake -B build-hexagon \
+          -G Ninja \
+          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+          -DANDROID_ABI=arm64-v8a \
+          -DANDROID_PLATFORM=android-28 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+          -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+          -DCMAKE_CXX_FLAGS="$CLI_HEX_FLAGS" \
+          -DBUILD_SHARED_LIBS=ON \
+          -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+          -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+          -DPREBUILT_LIB_DIR="$PREBUILT_LIB_DIR_IN" \
+          -DCMAKE_SHARED_LINKER_FLAGS=-llog \
+          -DGGML_HEXAGON=ON \
+          -DGGML_OPENCL=OFF \
+          -DGGML_VULKAN=OFF \
+          -DGGML_METAL=OFF \
+          -DGGML_OPENMP=OFF \
+          -DGGML_LLAMAFILE=OFF \
+          -DGGML_CPU_REPACK=ON \
+          -DNEMO_SPEECH_GGML_PATCHED=ON \
+          -DNEMO_SPEECH_BUILD_ASR=OFF \
+          -DNEMO_SPEECH_BUILD_DIAR=ON \
+          -DNEMO_SPEECH_BUILD_TTS=OFF \
+          -DNEMO_SPEECH_BUILD_NMT=OFF \
+          -DNEMO_SPEECH_BUILD_EXAMPLES=OFF \
+          -DNEMO_SPEECH_BUILD_TESTS=OFF \
+          -DNEMO_SPEECH_WITH_FLASHLIGHT=OFF \
+          -DNEMO_SPEECH_BUILD_GRPC=OFF
+
+          echo "=== Verify configured backends ==="
+          grep -E "^(GGML_HEXAGON|GGML_OPENCL|GGML_VULKAN|NEMO_SPEECH_BUILD_DIAR):" build-hexagon/CMakeCache.txt || true
+          grep -q "GGML_HEXAGON:BOOL=ON" build-hexagon/CMakeCache.txt
+          grep -q "GGML_VULKAN:BOOL=OFF" build-hexagon/CMakeCache.txt
+          grep -q "GGML_OPENCL:BOOL=OFF" build-hexagon/CMakeCache.txt
+          grep -q "NEMO_SPEECH_BUILD_DIAR:BOOL=ON" build-hexagon/CMakeCache.txt
+
+          # HTP skel 必须先建：install(FILES ${HTP_SKELS}) 不构成 build 依赖，
+          # 这就是 v10/v11 "skel 从未被 build" 的真相。失败必须硬退出。
+          for s in $SKELS; do
+          echo "=== Building HTP skel target: htp-$s ==="
+          cmake --build build-hexagon --target "htp-$s" -- -k0
+          test -f "build-hexagon/libggml-htp-$s.so"
+          done
+
+          echo "=== Build ==="
+          cmake --build build-hexagon --parallel 2
+
+          echo "=== Install ==="
+          cmake --install build-hexagon --prefix pkg-hexagon/nemo-speech
+
+          PKG=pkg-hexagon/nemo-speech
+          echo "=== Installed files ==="
+          find "$PKG" -maxdepth 2 -type f | sort
+
+          echo "=== Hard checks (no silent degradation) ==="
+          test -f "$PKG/lib/libggml-cpu.so"
+          if [ ! -f "$PKG/lib/libggml-hexagon.so" ]; then
+          FOUND_HEX_SO="$(find build-hexagon -maxdepth 3 -name libggml-hexagon.so | head -n1)"
+          if [ -n "$FOUND_HEX_SO" ]; then
+          echo "WARNING: install skipped libggml-hexagon.so, copying from $FOUND_HEX_SO"
+          cp "$FOUND_HEX_SO" "$PKG/lib/libggml-hexagon.so"
+          else
+          echo "ERROR: libggml-hexagon.so was not built"
+          exit 1
+          fi
+          fi
+          for s in $SKELS; do
+          if [ ! -f "$PKG/lib/libggml-htp-$s.so" ]; then
+          echo "ERROR: skel libggml-htp-$s.so missing from package"
+          exit 1
+          fi
+          done
+          if find "$PKG" -name "libggml-vulkan.so" -print -quit | grep -q .; then
+          echo "ERROR: Vulkan backend was unexpectedly built"
+          exit 1
+          fi
+          if find "$PKG" -name "libggml-opencl.so" -print -quit | grep -q .; then
+          echo "ERROR: OpenCL backend was unexpectedly built"
+          exit 1
+          fi
+
+          # bin/nemo-speech -> wrapper，真 ELF 放 libexec：任何调用路径都带默认 env。
+          mkdir -p "$PKG/libexec" "$PKG/scripts"
+          mv "$PKG/bin/nemo-speech" "$PKG/libexec/nemo-speech-core"
+          cat > "$PKG/bin/nemo-speech" <<"WRAP"
+          #!/data/data/com.termux/files/usr/bin/bash
+          set -e
+          BASE="$(cd "$(dirname "$0")/.." && pwd)"
+          export LD_LIBRARY_PATH="$BASE/lib:/vendor/lib64:/vendor/lib:${LD_LIBRARY_PATH:-}"
+          export ADSP_LIBRARY_PATH="$BASE/lib:${ADSP_LIBRARY_PATH:-}"
+          # 故意不设 GGML_HEXAGON_ARCH：让 ggml-hexagon 用 htpdrv_get_arch() 自检。
+          # 写死错的 arch 会同时改 skel 选择、DMA64 开关和 VTCM 预算，症状是静默错结果。
+          export GGML_HEXAGON_OPFILTER="${GGML_HEXAGON_OPFILTER:-__OPFILTER__}"
+          # diarize 的默认设备在 build 时写死（默认 cpu，保证一定出结果）；
+          # 用户自己传的 --device 在 argv 里更靠后，会覆盖这个默认值。
+          case "$1" in
+          diarize)
+          shift
+          exec "$BASE/libexec/nemo-speech-core" diarize --device "${NE_DEVICE:-__DEVICE__}" "$@"
+          ;;
+          *)
+          exec "$BASE/libexec/nemo-speech-core" "$@"
+          ;;
+          esac
+          WRAP
+          sed -i "s/__OPFILTER__/$HEXAGON_OPFILTER/" "$PKG/bin/nemo-speech"
+          sed -i "s/__DEVICE__/$DEFAULT_DEVICE/" "$PKG/bin/nemo-speech"
+          chmod +x "$PKG/bin/nemo-speech"
+
+          cat > "$PKG/scripts/run-termux.sh" <<"SHIM"
+          #!/data/data/com.termux/files/usr/bin/bash
+          # 旧入口保留：所有默认 env 现在都在 bin/nemo-speech 里。
+          exec "$(dirname "$0")/../bin/nemo-speech" "$@"
+          SHIM
+          chmod +x "$PKG/scripts/run-termux.sh"
+
+          cat > "$PKG/scripts/selftest.sh" <<"SELFTEST"
+          #!/data/data/com.termux/files/usr/bin/bash
+          # 用法: scripts/selftest.sh <model.gguf> <audio.wav>
+          # 退出码 0 = CPU 与 NPU 段数一致且非空；1 = 不一致/为空
+          set -u
+          BIN="$(cd "$(dirname "$0")/.." && pwd)/bin/nemo-speech"
+          MODEL="${1:?model path required}"
+          AUDIO="${2:?audio path required}"
+          OUT="$(mktemp -d)"
+          trap "rm -rf $OUT" EXIT
+          count() {
+          n=$(grep -c start "$1" 2>/dev/null)
+          echo "${n:-0}"
+          }
+          echo "== CPU baseline =="
+          "$BIN" diarize --device cpu -m "$MODEL" --format json -o "$OUT/cpu.json" "$AUDIO" || true
+          CPU=$(count "$OUT/cpu.json")
+          echo "cpu segments: $CPU"
+          echo "== NPU (auto) =="
+          "$BIN" diarize --device auto -m "$MODEL" --format json -o "$OUT/npu.json" "$AUDIO" || true
+          NPU=$(count "$OUT/npu.json")
+          echo "npu segments: $NPU"
+          echo "== NPU with all ops excluded (hexagon 只初始化，不认领算子) =="
+          GGML_HEXAGON_OPFILTER=".*" "$BIN" diarize --device auto -m "$MODEL" --format json -o "$OUT/allcpu.json" "$AUDIO" || true
+          ALLC=$(count "$OUT/allcpu.json")
+          echo "hexagon-allcpu segments: $ALLC"
+          if [ "$CPU" -lt 1 ]; then
+          echo "FAIL: CPU baseline produced no segments - model/audio/CLI problem, not a backend problem"
+          exit 1
+          fi
+          if [ "$NPU" != "$CPU" ]; then
+          echo "FAIL: NPU output differs from CPU ($NPU vs $CPU)"
+          if [ "$ALLC" = "$CPU" ]; then
+          echo "HINT: all-excluded matches CPU -> a specific HTP kernel is wrong"
+          echo "HINT: bisect with GGML_HEXAGON_OPFILTER=ROPE|FLASH_ATTN_EXT|MUL_MAT|UNARY|SOFT_MAX"
+          else
+          echo "HINT: even all-excluded differs -> buffer interop / model load on hexagon device"
+          fi
+          exit 1
+          fi
+          echo "PASS: NPU matches CPU baseline ($CPU segments)"
+          SELFTEST
+          chmod +x "$PKG/scripts/selftest.sh"
+
+          cat > "$PKG/README.txt" <<"README"
+          nemo-speech (Android arm64, CPU + Hexagon, diarization only)
+          ==========================================================
+          bin/nemo-speech            wrapper (LD_LIBRARY_PATH / ADSP_LIBRARY_PATH / OPFILTER 默认值)
+          libexec/nemo-speech-core   真正的 ELF
+          lib/                       libggml*, libggml-hexagon.so, libggml-htp-vNN.so
+          scripts/selftest.sh        设备侧自检
+
+          用法:
+          ./bin/nemo-speech doctor
+          ./bin/nemo-speech diarize -m <model.gguf> --device auto audio.wav
+          ./scripts/selftest.sh <model.gguf> audio.wav
+
+          注意:
+          - 不要设置 GGML_HEXAGON_ARCH，除非确认硬件 arch；写错=静默错结果。
+          - diarize 默认设备在 build 时定（本包默认 __DEVICE__ 写入 bin 脚本）；
+            想临时切 NPU: NE_DEVICE=auto ./bin/nemo-speech diarize ... 或直接传 --device auto。
+          - --device auto / --device gpu 在这个包里就是 Hexagon；--device cpu 是纯 CPU。
+          - 结果为空时先跑 selftest.sh：它能一句话区分 kernel 错还是 buffer 互操作错。
+          README
+          sed -i "s/__DEVICE__/$DEFAULT_DEVICE/" "$PKG/README.txt"
+
+          echo "=== Final package layout ==="
+          find "$PKG" -type f | sort
+          echo "=== ELF NEEDED ==="
+          readelf -d "$PKG/libexec/nemo-speech-core" | grep NEEDED || true
+          echo "=== hexagon backend NEEDED (libcdsprpc 必须出现) ==="
+          readelf -d "$PKG/lib/libggml-hexagon.so" | grep NEEDED || true
+          '
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          test -f pkg-hexagon/nemo-speech/bin/nemo-speech
+          test -f pkg-hexagon/nemo-speech/libexec/nemo-speech-core
+          test -x pkg-hexagon/nemo-speech/scripts/selftest.sh
+          tar -czf "$PACKAGE_FILE" -C pkg-hexagon nemo-speech
+          tar -tzf "$PACKAGE_FILE" | head -40
+
+      - name: Create build metadata
+        run: |
+          set -euo pipefail
+          sha256sum "$PACKAGE_FILE" > SHA256SUMS
+          printf '%s\n' \
+            "repository=$GITHUB_REPOSITORY" \
+            "nemo_speech_commit=$NEMO_SPEECH_SHA" \
+            "llama_cpp_pinned_commit=$LLAMA_CPP_PINNED_SHA" \
+            "llama_cpp_built_commit=$LLAMA_CPP_SHA" \
+            "llama_cpp_overridden=${{ inputs.llama_ref != '' }}" \
+            "skels=$SKELS" \
+            "default_opfilter=$HEXAGON_OPFILTER" \
+            "ggml_hexagon_arch=autodetect" \
+            "ref=$GITHUB_REF_NAME" \
+            "run_id=$GITHUB_RUN_ID" \
+            "run_url=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > BUILD_INFO.txt
+          cat BUILD_INFO.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nemo-speech-android-hexagon-diar-phone
+          path: |
+            ${{ env.PACKAGE_FILE }}
+            SHA256SUMS
+            BUILD_INFO.txt
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish rolling Termux release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          printf '%s\n' \
+            "Rolling Android CPU + Hexagon build of NeMo-Speech.cpp (diarization-only) for Termux." \
+            "" \
+            "VERIFY BEFORE USE: run scripts/selftest.sh <model> <audio> on the device." \
+            "It compares --device cpu against --device auto and exits non-zero on mismatch." \
+            "" \
+            "NeMo-Speech.cpp commit: $NEMO_SPEECH_SHA" \
+            "llama.cpp: $LLAMA_CPP_SHA (pinned: $LLAMA_CPP_PINNED_SHA, overridden: ${{ inputs.llama_ref != '' }})" \
+            "HTP skels: $SKELS (arch is auto-detected at runtime, never forced)" \
+            "Default GGML_HEXAGON_OPFILTER: $HEXAGON_OPFILTER" \
+            "Actions run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            > "$notes_file"
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "NeMo-Speech.cpp Android Hexagon diarization phone latest" \
+              --notes-file "$notes_file" \
+              --prerelease
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "NeMo-Speech.cpp Android Hexagon diarization phone latest" \
+              --notes-file "$notes_file" \
+              --prerelease
+          fi
+
+          gh release upload "$RELEASE_TAG" \
+            "$PACKAGE_FILE" SHA256SUMS BUILD_INFO.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
