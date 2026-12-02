@@ -1,0 +1,224 @@
+# version: v23
+# llama.cpp test-backend-ops Android CPU + Hexagon build
+# Standalone diagnostic workflow (separate from nemo-speech-android-hexagon_v1..v18).
+#
+# Why this exists: v1-v18 (NeMo-Speech.cpp diar builds) established that no
+# tested partial-Hexagon-offload configuration (OPFILTER excluding ROPE,
+# ROPE+FLASH_ATTN, GELU, ROPE+GELU, MUL_MAT, or GGML_HEXAGON_MM_SELECT=0)
+# produces correct diarization output on real voiced audio -- each either
+# crashes or silently returns empty segments. Black-box testing against the
+# full diarize CLI cannot narrow this further: it only tells us pass/fail on
+# the final RTTM/JSON, not which op and tensor shape first produces wrong
+# numbers.
+#
+# This workflow builds llama.cpp's OWN test-backend-ops tool directly from
+# the raw ggml-org/llama.cpp repo (NOT through NeMo-Speech.cpp's CMake
+# wrapper or its 44 patches -- those are irrelevant here: test-backend-ops
+# is a pure ggml/llama.cpp op-correctness harness, has no SentencePiece or
+# diarization-specific dependency, and does not need NeMo-Speech.cpp at
+# all). This sidesteps the v18 patch-apply failure entirely (NeMo-Speech.cpp
+# patches were written against the pinned bd4f514 tree and don't apply
+# cleanly to a newer llama.cpp; test-backend-ops needs no such patches).
+#
+# v20 fix (found by reading the real tests/CMakeLists.txt at this pinned
+# commit): test-backend-ops is defined there via `llama_build(test-backend-ops.cpp)`,
+# and the tests/ subdirectory is only added to the build graph when the
+# TOP-LEVEL CMakeLists.txt option LLAMA_BUILD_TESTS is ON -- not
+# GGML_BUILD_TESTS, which v19 mistakenly relied on (likely a no-op/unused
+# variable). v19 additionally passed -DLLAMA_BUILD_TESTS=OFF, which would
+# have excluded tests/ entirely and made the later
+# `cmake --build build-tbo --target test-backend-ops` fail with "target not
+# found". Fixed: flip to -DLLAMA_BUILD_TESTS=ON, drop the ineffective
+# GGML_BUILD_TESTS flag.
+#
+# v21 fix (based on real CI log -- v20 built successfully but produced ZERO
+# HTP skel .so files, "Verify hexagon libs present" printed "WARNING: no
+# HTP skel .so files found"): the explicit per-skel build loop
+# (`cmake --build build-tbo --target "htp-v$v" -j"$(nproc)" -k0`) failed
+# every single iteration with "Unknown argument -k0" -- -k0 is a native
+# ninja option (keep going past N failures), not a `cmake --build` option
+# of its own, so cmake rejected it before ever invoking ninja. The `|| true`
+# only swallowed the resulting error, masking that none of the 4 targets
+# were ever actually attempted. Fixed: pass native options after `--`, i.e.
+# `cmake --build build-tbo --target "htp-v$v" -j"$(nproc)" -- -k0`.
+#
+# v22 fix (found by reading ggml-hexagon.cpp directly, before running this
+# version -- not from a failed CI run this time): the usage examples and
+# run-test-backend-ops.sh wrapper told the user to pass `-b Hexagon0`.
+# That device name does not exist. Confirmed in source:
+#   - ggml_backend_hexagon_device_get_description() returns "Hexagon" --
+#     that is only a human-readable description string, not the device name.
+#   - the actual per-device name (what ggml_backend_dev_name() returns, and
+#     what test-backend-ops' -b filter matches against) defaults to "HTP0"
+#     (opt_device_configs[0].name = "HTP0"; further devices HTP1, HTP2, ...).
+#   - the backend registry name (ggml_backend_reg_name()) is "HTP".
+# Fixed: usage examples and the wrapper script now say `-b HTP0`.
+#
+# v23 fix (based on real on-device run -- v22 package ran on the phone, and
+# failed immediately): "CANNOT LINK EXECUTABLE ./test-backend-ops: library
+# libllama-common.so not found; needed by main executable". Root cause:
+# tests/CMakeLists.txt's llama_build() helper does
+# target_link_libraries(${TEST_TARGET} PRIVATE llama llama-common) --
+# test-backend-ops needs BOTH libllama.so AND libllama-common.so (a separate
+# shared lib) at runtime, but the "Collect artifacts" step's find commands
+# only ever searched for "libggml*.so" and "libllama.so" by exact/glob name,
+# never "libllama-common.so" (or any other shared dep that might exist).
+# Fixed: broadened the collection to `find build-tbo -name "lib*.so"`, which
+# copies every shared library actually produced (including llama-common and
+# any future dependency), instead of enumerating specific names piecemeal.
+#
+# Pinned to bd4f514db14d87fded667787a7a963bfbaa98e89 (2026-09-23) -- the same
+# llama.cpp commit used throughout v1-v18 -- so results are directly
+# comparable to everything tested so far on-device.
+#
+# What it does differently from a normal llama-bench/build: enables
+# GGML_BUILD_TESTS=ON (test-backend-ops is gated behind this; llama.cpp's
+# own CMakeLists only adds the tests/ subdirectory when it's ON) alongside
+# GGML_HEXAGON=ON, builds only the test-backend-ops target (and its
+# dependencies: ggml, ggml-cpu, ggml-hexagon, libggml-htp-v81.so), and
+# packages it with the Hexagon shared libs so it is a drop-in replacement
+# for `nemo-speech diarize` as a precision probe.
+#
+# On-device usage once unpacked (see run-test-backend-ops.sh in the
+# package; device name is HTP0, not Hexagon0 -- see v22 fix note above):
+#   ./test-backend-ops -b HTP0 -o ROPE                 # one op, verbose
+#   ./test-backend-ops -b HTP0 -o SOFTMAX,CONT,NORM,GET_ROWS,MUL_MAT
+#   # add -p "<regex>" to filter specific tensor shapes/types if the op list
+#   # is too slow (test-backend-ops permutes many shapes per op by default).
+# Each failing case prints the op, backend, tensor shapes/types and the
+# measured error (NMSE or similar) against the CPU reference -- this is the
+# exact number that was invisible in the diarize CLI's crash/empty-result
+# binary outcome.
+
+name: Build llama.cpp test-backend-ops Android CPU + Hexagon
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: llama-cpp-test-backend-ops-hexagon-phone.tar.gz
+  RELEASE_TAG: llama-cpp-test-backend-ops-hexagon-phone-latest
+  LLAMA_CPP_PIN: bd4f514db14d87fded667787a7a963bfbaa98e89
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout llama.cpp (raw, no NeMo-Speech.cpp wrapper)
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ env.LLAMA_CPP_PIN }}
+          fetch-depth: 1
+
+      - name: Record upstream commit
+        run: |
+          echo "LLAMA_CPP_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build test-backend-ops for Android CPU + Hexagon
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+              set -euo pipefail
+              cd /workspace
+
+              echo "=== Toolchain environment ==="
+              echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+              echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+              echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+
+              rm -rf build-tbo pkg-tbo
+
+              echo "=== Configure (CPU + Hexagon, tests enabled, no server/examples) ==="
+              cmake -S . -B build-tbo -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=arm64-v8a \
+                -DANDROID_PLATFORM=android-28 \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+                -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+                -DGGML_HEXAGON=ON \
+                -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+                -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+                -DPREBUILT_LIB_DIR=toolv19_v81 \
+                -DCMAKE_SHARED_LINKER_FLAGS=-llog \
+                -DLLAMA_BUILD_TESTS=ON \
+                -DGGML_BUILD_EXAMPLES=OFF \
+                -DLLAMA_BUILD_EXAMPLES=OFF \
+                -DLLAMA_BUILD_SERVER=OFF \
+                -DLLAMA_BUILD_TOOLS=OFF \
+                -DLLAMA_CURL=OFF
+
+              echo "=== Build test-backend-ops only ==="
+              cmake --build build-tbo --target test-backend-ops -j"$(nproc)"
+
+              echo "=== Build the 4 HTP skels explicitly (known: not pulled in by default target graph, see v11 notes) ==="
+              for v in 73 75 79 81; do
+                cmake --build build-tbo --target "htp-v$v" -j"$(nproc)" -- -k0 || true
+              done
+
+              echo "=== Collect artifacts ==="
+              mkdir -p pkg-tbo
+              find build-tbo -name "test-backend-ops" -type f -exec cp {} pkg-tbo/ \;
+              find build-tbo -name "lib*.so" -exec cp {} pkg-tbo/ \;
+
+              echo "=== Package contents ==="
+              ls -la pkg-tbo/
+            '
+
+      - name: Verify hexagon libs present
+        run: |
+          test -f pkg-tbo/test-backend-ops || { echo "test-backend-ops binary missing"; exit 1; }
+          test -f pkg-tbo/libggml-hexagon.so || { echo "libggml-hexagon.so missing"; exit 1; }
+          ls pkg-tbo/libggml-htp-v*.so || { echo "WARNING: no HTP skel .so files found"; }
+
+      - name: Write run script and BUILD_INFO
+        run: |
+          cat > pkg-tbo/run-test-backend-ops.sh <<'EOF'
+          #!/data/data/com.termux/files/usr/bin/bash
+          # Usage: ./run-test-backend-ops.sh -b HTP0 -o ROPE
+          #        ./run-test-backend-ops.sh -b HTP0 -o SOFTMAX,CONT,NORM,GET_ROWS,MUL_MAT
+          # Compares each op's Hexagon output against the CPU reference and
+          # prints a pass/fail + numeric error (NMSE) per tensor shape/type
+          # tested -- unlike the diarize CLI, this does not depend on any
+          # audio file or model and isolates exactly one ggml op at a time.
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          export LD_LIBRARY_PATH="$PWD:${LD_LIBRARY_PATH:-}"
+          export ADSP_LIBRARY_PATH="$PWD:${ADSP_LIBRARY_PATH:-}"
+          exec ./test-backend-ops "$@"
+          EOF
+          chmod +x pkg-tbo/run-test-backend-ops.sh
+
+          printf '%s\n' \
+            "repository=ggml-org/llama.cpp" \
+            "llama_cpp_commit=$LLAMA_CPP_SHA" \
+            "purpose=per-op CPU vs Hexagon numeric diff (NMSE) for ROPE/SOFTMAX/CONT/NORM/GET_ROWS/MUL_MAT" \
+            "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > pkg-tbo/BUILD_INFO.txt
+          cat pkg-tbo/BUILD_INFO.txt
+
+      - name: Create tarball
+        run: |
+          tar -C pkg-tbo -czf "$PACKAGE_FILE" .
+          ls -la "$PACKAGE_FILE"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: llama.cpp test-backend-ops (Android CPU + Hexagon)
+          files: ${{ env.PACKAGE_FILE }}
+          body: |
+            Standalone test-backend-ops binary (pinned llama.cpp @ ${{ env.LLAMA_CPP_PIN }})
+            built for Android arm64 with GGML_HEXAGON=ON, for per-op CPU vs
+            Hexagon numeric comparison. See BUILD_INFO.txt and
+            run-test-backend-ops.sh inside the package.
