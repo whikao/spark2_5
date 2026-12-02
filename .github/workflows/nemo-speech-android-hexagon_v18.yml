@@ -51,9 +51,9 @@ on:
         required: false
         default: "toolv21_v81"
       default_device:
-        description: "wrapper 里 diarize 的默认设备（cpu=保证出结果，auto=Hexagon 实验）"
+        description: "wrapper 里 diarize 的默认设备（auto=Hexagon，cpu=纯 CPU 兜底）"
         required: false
-        default: "cpu"
+        default: "auto"
 
 permissions:
   contents: write
@@ -202,8 +202,11 @@ jobs:
           CLI_HEX_FLAGS="-DNEMO_SPEECH_CLI_VULKAN=1"
           fi
 
-          case "${DEFAULT_DEVICE:-cpu}" in
-          cpu|auto) ;;
+          # workflow_dispatch 的输入可以被人清空，这里统一兜底：留空按 auto 处理。
+          # 后面的 sed 也要用兜底后的值，否则 wrapper 会变成 --device "" 并直接报错。
+          DEFAULT_DEVICE="${DEFAULT_DEVICE:-auto}"
+          case "$DEFAULT_DEVICE" in
+          auto|cpu) ;;
           *) echo "ERROR: default_device 只能是 cpu 或 auto"; exit 1 ;;
           esac
           case "$HEXAGON_OPFILTER" in
@@ -293,7 +296,14 @@ jobs:
           for s in $SKELS; do
           echo "=== Building HTP skel target: htp-$s ==="
           cmake --build build-hexagon --target "htp-$s" -- -k0
-          test -f "build-hexagon/libggml-htp-$s.so"
+          # skel 落在 ggml/src/ggml-hexagon/ 下（ExternalProject 的 CMAKE_INSTALL_LIBDIR），
+          # 不是 build-hexagon/ 根目录；用 find 以免布局变化时又误判。
+          SKEL_SO="$(find build-hexagon -name "libggml-htp-$s.so" -print -quit)"
+          if [ -z "$SKEL_SO" ]; then
+          echo "ERROR: htp-$s 构建完成但找不到 libggml-htp-$s.so"
+          exit 1
+          fi
+          echo "skel: $SKEL_SO"
           done
 
           echo "=== Build ==="
