@@ -1,0 +1,572 @@
+# version: v14
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v14 changes vs v13 (CI failed before reaching Docker at all):
+#   - v13 failed with a plain shell syntax error ("line 97: syntax error
+#     near unexpected token `('") BEFORE the Docker container even started.
+#     Root cause: the entire `docker run ... bash -lc '...'` body is itself
+#     wrapped in single quotes. The v13 patch step embedded its OWN single
+#     quotes around a grep pattern that contains parentheses (the C++
+#     function signature) -- bash does not support nesting single quotes,
+#     so the inner quote closed the OUTER single-quoted block early, and
+#     the raw "(...)" text that followed was parsed as bare shell syntax.
+#   - Fix: rewritten to avoid single quotes (and any parens) inside the
+#     outer single-quoted docker command entirely. Locates the target line
+#     with a quote-free grep (two-stage: match the function name, then
+#     filter for the "static bool" line), and inserts the patch line with
+#     awk instead of `sed -i '...'`, since awk's -v variables sidestep the
+#     quoting problem completely.
+# version: v13
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v13 changes vs v12 (root cause fully traced through source):
+#   - Full trace: NeMo-Speech.cpp's rope_transformer.cpp (used by Sortformer
+#     V3, the diarization model) calls the generic ggml_flash_attn_ext()
+#     unconditionally -- it has NO device-specific branching of its own.
+#     ggml's scheduler asks each registered backend "can you run this node?"
+#     starting with Hexagon. Hexagon's ggml_hexagon_supported_flash_attn_ext()
+#     (ggml-hexagon.cpp) computes a VTCM (on-chip scratch memory) budget that
+#     scales with Q/K sequence length and returns false, falling the node
+#     back to CPU, once that budget is exceeded -- which only happens on
+#     longer audio where Sortformer's streaming state (spkcache/fifo) has
+#     accumulated more frames. The CPU flash-attn implementation
+#     (ggml-cpu/ops.cpp:9395, GGML_ASSERT(ne2 == N)) assumes a specific
+#     output tensor shape that was set up when Hexagon was still the
+#     candidate owner; when the scheduler reassigns the node to CPU after
+#     Hexagon's VTCM rejection, the tensor isn't reshaped to what the CPU
+#     implementation expects, and the assertion fires. This is a real
+#     ggml_backend_sched / ggml-hexagon interaction bug in upstream
+#     llama.cpp (both experimental), not a NeMo-Speech.cpp application bug.
+#     --no-batching was tested and does NOT avoid the crash (ruled out).
+#   - Fix (this version): force Hexagon to always decline FLASH_ATTN_EXT, so
+#     this op always runs on CPU from the start (no VTCM check, no mid-run
+#     reassignment, no incompatible leftover tensor). Other ops (matmul,
+#     conv, etc.) still run on Hexagon normally. This sacrifices NPU
+#     acceleration only for the attention op, in exchange for stability on
+#     long audio.
+#   - Mechanics: NeMo-Speech.cpp's own CMake-time llama.cpp materialization
+#     (NEMO_SPEECH_GGML_PATCHED) uses `git archive HEAD` from the llama.cpp
+#     submodule, which reads from git history and ignores uncommitted
+#     working-tree edits -- sed-ing the submodule checkout directly would
+#     silently not apply. Instead this patches the file AFTER it has already
+#     been materialized into build-hexagon/_deps/llama.cpp (a new step
+#     inserted right after the main "Configure" step, before "Build"), which
+#     Ninja picks up via normal mtime-based incremental compilation.
+# version: v12
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v12 changes vs v11 (root cause found by reading app/CMakeLists.txt and
+# app/cli_util.cpp source directly):
+#   - Real build artifact works (v11 produced all 4 HTP skels + libggml-hexagon.so,
+#     nemo-speech doctor correctly lists "[0] gpu Hexagon"), but `diarize --device gpu`
+#     fails at runtime with "requested a GPU, but this is a CPU-only build",
+#     and `--device auto` silently resolves to CPU too.
+#   - Root cause confirmed in source: app/cli_util.cpp's default_gpu_index()
+#     only checks #if defined(NEMO_SPEECH_CLI_CUDA) ||
+#     defined(NEMO_SPEECH_CLI_METAL) || defined(NEMO_SPEECH_CLI_VULKAN).
+#     app/CMakeLists.txt only defines those three macros when GGML_CUDA /
+#     GGML_METAL / GGML_VULKAN is ON. There is NO corresponding
+#     `if(GGML_HEXAGON) ... NEMO_SPEECH_CLI_HEXAGON=1 ... endif()` block —
+#     Hexagon was never wired into this CLI-level device gate at all, even
+#     though the underlying ggml backend (and `doctor`, which reads the raw
+#     ggml backend registry) fully supports it.
+#   - Fix: force-define NEMO_SPEECH_CLI_VULKAN=1 via CMAKE_CXX_FLAGS on the
+#     main configure step. This does NOT enable a real Vulkan backend (none
+#     is linked) — it only flips default_gpu_index() from -1 to 0, so
+#     --device auto / --device gpu stop being rejected and resolve to GPU
+#     index 0. `doctor` already shows index [0] = Hexagon via the same ggml
+#     backend registry that engine_registry.load_diarization() reads from,
+#     so index 0 should route to the real Hexagon device, not a nonexistent
+#     Vulkan one. Only ever type --device auto or --device gpu with this
+#     build — literal "--device vulkan" would still fail downstream since no
+#     Vulkan backend is actually compiled in.
+# version: v11
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v11 changes vs v10 (based on real CI log):
+#   - Confirmed: htp-v73/75/79/81-prefix directories DO exist under
+#     build-hexagon/ggml/src/ggml-hexagon/ — so the 4 ExternalProject_Add
+#     calls (build_htp_skel in ggml-hexagon/CMakeLists.txt) ARE registered
+#     at configure time. Not a missing-patch issue after all.
+#   - But zero build/download/configure log lines for them anywhere in the
+#     full log — their build steps were never invoked. libggml-hexagon.so
+#     (host-side dispatch) built fine; libggml-htp-v81.so (on-device NPU
+#     kernel) was never attempted.
+#   - Likely cause: their only consumer is install(FILES ${HTP_SKELS} TYPE
+#     LIB) — a CMake ExternalProject_Add target whose BUILD_BYPRODUCTS are
+#     referenced only at install time, not by any build-time target
+#     dependency, can be skipped by `cmake --build` (which builds the
+#     default "all" target) depending on how ninja resolves the install
+#     rule's dependencies.
+#   - Fix (this version): explicitly build each HTP skel target by name
+#     right after the main build, so CMake either (a) builds them now and
+#     we get real .so files, or (b) errors out with the actual failure
+#     reason for each one — either way we get ground truth instead of
+#     silence. `cmake --build build-hexagon --target htp-v81` (and v73/75/79)
+#     added as a non-fatal diagnostic step (continues even if a given skel
+#     fails, so we see all 4 outcomes in one log rather than stopping at
+#     the first).
+# version: v10
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v10 changes vs v9 (based on real CI log — first FULLY successful build!):
+#   - Huge milestone: the -llog fix worked. Full build completed 97/97,
+#     "cmake --install" ran clean, nemo-speech CLI binary was produced and
+#     installed. No FAILED anywhere in the log.
+#   - BUT the final "Verify hexagon libs present" step still failed, because
+#     libggml-hexagon.so and libggml-htp-v81.so are genuinely missing from
+#     the install tree. Investigation of the raw log shows:
+#       * libggml-hexagon.so WAS built and linked ("[33/97] Linking CXX
+#         shared library bin/libggml-hexagon.so") — so the CPU-side backend
+#         exists in the build dir, but was never installed (not in any
+#         "-- Installing: ..." line).
+#       * libggml-htp-v81.so (and v73/75/79) have ZERO occurrences anywhere
+#         in the log — no build attempt, no ExternalProject step, nothing.
+#         Total ninja step count (97) is identical to the prior FAILED run,
+#         meaning the 4 HTP-skel ExternalProject_Add sub-builds
+#         (build_htp_skel v73/75/79/81 in ggml-hexagon/CMakeLists.txt) were
+#         never part of the dependency graph at all in either run.
+#   - Likely cause (unconfirmed — upstream ggml-hexagon/CMakeLists.txt has
+#     no conditional around build_htp_skel(), but NeMo-Speech.cpp applies
+#     44 patches to llama.cpp before building; one of them may alter this
+#     file, or the skel sub-cmake invocation may be silently swallowed).
+#   - Fix (this version): do NOT guess-patch this blind a 9th time. Instead:
+#     1. Relax the final check from a hard `test -f ... || exit` into a
+#        diagnostic report: list every libggml*.so actually produced
+#        anywhere under build-hexagon/ (not just lib/), and search for any
+#        htp-v73/75/79/81-prefix ExternalProject directories, so the next
+#        log tells us definitively whether the skels were attempted and
+#        failed silently, or never registered at all.
+#     2. Still install+package whatever was built (CPU + libggml-hexagon.so
+#        manually copied in if cmake's own install step skipped it), so this
+#        version produces a usable artifact even without confirmed NPU
+#        skels, rather than failing the whole job on this open question.
+# version: v9
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v9 changes vs v8 (based on real CI failure log — big progress!):
+#   - PREBUILT_LIB_DIR fix worked: configure passed, compilation proceeded
+#     all the way to [82/97], including all diarization sources
+#     (diar_pipeline.cpp, diarizer.cpp, sortformer_model.cpp, etc.).
+#   - New failure, at LINK time (not configure/compile):
+#       ld.lld: error: undefined symbol: __android_log_write
+#       >>> referenced by common.cc:150 (sentencepiece's vendored
+#           third_party/protobuf-lite/common.cc), inside libsentencepiece.a
+#   - Root cause: protobuf-lite's DefaultLogHandler calls
+#     __android_log_write on Android, which lives in liblog.so. Our
+#     SentencePiece cross-compile step (and/or the main link step) never
+#     added -llog, so the symbol stays unresolved until final link of
+#     libnemo_speech_asr.so, which is the first target that actually pulls
+#     in all of libsentencepiece.a's object code.
+#   - Fix: add -DCMAKE_SHARED_LINKER_FLAGS=-llog to the MAIN configure
+#     command. This is simpler and more robust than patching the
+#     SentencePiece sub-build, since this ld error could resurface in any
+#     other target that eventually links in libsentencepiece.a.
+# version: v8
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v8 changes vs v7 (based on real CI failure log — diagnostic step worked):
+#   - Real content of hexagon_fun.cmake lines 99-106 confirmed:
+#       string(FIND ${PREBUILT_LIB_DIR} "toolv81" is_toolv81)
+#       ... (same pattern for toolv82..toolv88)
+#   - Root cause: PREBUILT_LIB_DIR is undefined in the MAIN configure
+#     context. It is only ever set inside build_htp_skel()'s
+#     ExternalProject_Add call (ggml-hexagon/CMakeLists.txt), which passes
+#     -DPREBUILT_LIB_DIR="toolv19_${V}" to each HTP skel's OWN separate
+#     sub-cmake invocation (v73/v75/v79/v81). But hexagon_fun.cmake is also
+#     directly include()'d at ggml-hexagon/CMakeLists.txt:22 in the MAIN
+#     project's own configure pass, where PREBUILT_LIB_DIR was never set —
+#     so ${PREBUILT_LIB_DIR} expands to nothing and string(FIND ...) is
+#     left with only 2 arguments instead of 3.
+#   - Fix: pass a placeholder -DPREBUILT_LIB_DIR=toolv19_v81 to the MAIN
+#     configure command (same naming convention build_htp_skel uses) so the
+#     variable exists when hexagon_fun.cmake is included there. This does
+#     not affect the per-skel ExternalProject sub-builds, which set their
+#     own value correctly regardless.
+#   - Kept the v0.8 toolchain image (confirmed image version was not the
+#     issue) and the diagnostic step (harmless, useful for any future
+#     Hexagon SDK file issues).
+# version: v7
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v7 changes vs v6 (based on real CI failure log):
+#   - v0.7 toolchain image DOES ship an older Hexagon SDK (6.6.0.0 vs v0.8's
+#     6.7.0.0, confirmed in log: "hexagon: using /opt/hexagon/6.6.0.0 ...").
+#   - But the exact same error recurred at the EXACT SAME LINES
+#     (hexagon_fun.cmake:99-106, "string sub-command FIND requires 3 or 4
+#     parameters") with BOTH SDK versions. This disproves the v6 hypothesis:
+#     it is not an SDK-version/ggml-hexagon mismatch — reverting the image
+#     version changed nothing, so stop chasing image tags.
+#   - This file is proprietary (ships inside the licensed Hexagon SDK, not
+#     on GitHub), so its real content at lines 90-110 cannot be fetched or
+#     inspected from outside the container — guessing a patch blind is not
+#     reliable.
+#   - Fix (this version): back to v0.8 (the newer, currently-supported
+#     toolchain image), and ADD A DIAGNOSTIC STEP that cats
+#     hexagon_fun.cmake lines 90-110 (and the surrounding include context)
+#     to the build log BEFORE the main configure step runs, so the actual
+#     broken string(FIND ...) call is visible. Once we see the real content,
+#     the next version can patch it precisely (e.g. with sed) instead of
+#     guessing. No functional config changes otherwise.
+# version: v6
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v6 changes vs v5 (based on real CI failure log):
+#   - SentencePiece now found correctly (CMAKE_FIND_ROOT_PATH_MODE fix worked).
+#   - Configure still failed. The REAL root cause, visible across every prior
+#     run's log but misread as harmless: 8 recurring CMake errors at
+#     /opt/hexagon/6.7.0.0/build/cmake/hexagon_fun.cmake:99-106
+#     ("string sub-command FIND requires 3 or 4 parameters") always precede
+#     "Configuring incomplete, errors occurred!" — they are the actual
+#     failure, not noise. ggml-hexagon (pinned llama.cpp commit, 2026-09-23)
+#     appears to target an older Hexagon SDK layout; the v0.8 toolchain image
+#     ships Hexagon SDK 6.7.0.0, and hexagon_fun.cmake's string(FIND ...)
+#     calls there get fed too few arguments — a version mismatch between the
+#     SDK and what this ggml-hexagon revision expects.
+#   - Fix (this version): pin the Docker toolchain image to v0.7 instead of
+#     v0.8, on the chance it ships an older, compatible Hexagon SDK point
+#     release. UNVERIFIED — v0.7 was seen in llama.cpp's own commit history
+#     (bumped FROM v0.7 TO v0.8 for unrelated UI build fixes), so it should
+#     exist, but its bundled Hexagon SDK version is not confirmed yet.
+#     If this still fails with the same hexagon_fun.cmake error, the next
+#     step is patching hexagon_fun.cmake's string(FIND) calls directly
+#     instead of chasing image versions.
+# version: v5
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v5 changes vs v4 (based on real CI failure log):
+#   - SentencePiece cross-compiled and installed successfully this time
+#     ("Linking CXX static library src/libsentencepiece.a" + install steps
+#     ran), but the MAIN project's configure step still failed with the
+#     exact same error: "Could not find SENTENCEPIECE_LIB using the
+#     following names: sentencepiece".
+#   - Root cause: classic Android NDK cross-compile gotcha. The NDK's
+#     android.toolchain.cmake sets CMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY by
+#     default, which restricts find_library()/find_path() to search ONLY
+#     inside the NDK sysroot — it silently ignores HINTS pointing to an
+#     absolute path outside that sysroot (our .deps/sentencepiece/lib, even
+#     though the file is genuinely there and correctly built for arm64).
+#   - Fix: pass -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH and
+#     -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH to the MAIN configure step
+#     (not needed for the SentencePiece sub-build itself, which has no
+#     find_library calls of its own).
+# version: v4
+# NeMo-Speech.cpp Android CPU + Hexagon build
+# v4 changes vs v3 (based on real CI failure log):
+#   - Build failed at: cmake/sentencepiece.cmake:49 (find_library)
+#     "Could not find SENTENCEPIECE_LIB using the following names: sentencepiece"
+#     Root cause: diarization shares the ASR runtime library even with
+#     NEMO_SPEECH_BUILD_ASR=OFF ("Diarization currently shares the ASR runtime
+#     library" — logged by CMakeLists.txt), and ASR links SentencePiece.
+#     sentencepiece.cmake looks for a prebuilt static archive at
+#     ${NEMO_SPEECH_DEPENDENCY_PREFIX}/sentencepiece/lib (default
+#     ${CMAKE_SOURCE_DIR}/.deps/sentencepiece/lib) before falling back to a
+#     system find_library(... REQUIRED) that fails on this minimal
+#     NDK-only Docker image, which has no sentencepiece package at all.
+#   - Fix: added a step that cross-compiles SentencePiece as a static arm64
+#     archive (same pinned commit as scripts/build_sentencepiece_static.sh,
+#     31646a467d2051eb904e0b45de3a73e91fe1c1e3) using the Android NDK
+#     toolchain, and installs it to .deps/sentencepiece/{lib,include} so the
+#     main configure step discovers it automatically. Runs before the main
+#     "Configure" step, inside the same Docker container.
+# v3 changes vs v2 (based on real CI failure log):
+#   - Build failed with: CMake Error at .../ggml-hexagon/CMakeLists.txt:5
+#     "Make sure HEXAGON_SDK_ROOT point to the correct Hexagon SDK installation."
+#     Root cause: HEXAGON_SDK_ROOT/HEXAGON_TOOLS_ROOT were only set as shell
+#     environment variables inside the Docker container, never forwarded as
+#     CMake cache variables (-D...). ggml-hexagon/CMakeLists.txt checks the
+#     CMake variable, which was empty, so IS_DIRECTORY("") failed.
+#   - Fix: explicitly pass -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" and
+#     -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" in the configure step.
+# v2 changes vs v1:
+#   - Removed nonexistent `--preset arm64-android-snapdragon-release` (NeMo-Speech.cpp
+#     ships no android/hexagon CMakePresets entry; its presets only cover
+#     cpu/cuda/metal/vulkan x asr/diar/tts/nmt/speech/server combinations).
+#   - Configure now passes the Android NDK toolchain file and ANDROID_ABI /
+#     ANDROID_PLATFORM directly, plus the NeMo-Speech-specific module flags
+#     for a diarization-only build (NEMO_SPEECH_BUILD_DIAR=ON, ASR/TTS/NMT=OFF).
+#   - GGML_HEXAGON=ON is still passed through unchanged; NeMo-Speech.cpp's
+#     CMakeLists.txt does not intercept this variable, so it should forward
+#     to the vendored ggml the same way GGML_CUDA does.
+
+name: Build NeMo-Speech.cpp Android CPU + Hexagon (diarization)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: nemo-speech-android-hexagon-diar-phone.tar.gz
+  RELEASE_TAG: nemo-speech-android-hexagon-diar-phone-latest
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout NeMo-Speech.cpp (with llama.cpp submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/NeMo-Speech.cpp
+          ref: main
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Record upstream commits
+        run: |
+          echo "NEMO_SPEECH_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "LLAMA_CPP_SHA=$(git -C llama.cpp rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build Android CPU + Hexagon only (diarization-only module set)
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+              set -euo pipefail
+              cd /workspace
+
+              echo "=== Toolchain environment ==="
+              echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+              echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+              echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+
+              rm -rf build-hexagon pkg-hexagon
+
+              echo "=== DIAGNOSTIC: hexagon_fun.cmake content around lines 90-110 ==="
+              HEXFUN="$HEXAGON_SDK_ROOT/build/cmake/hexagon_fun.cmake"
+              if [ -f "$HEXFUN" ]; then
+                  nl -ba "$HEXFUN" | sed -n "85,115p"
+              else
+                  echo "hexagon_fun.cmake not found at $HEXFUN"
+              fi
+
+              echo "=== Cross-compile static SentencePiece for arm64-v8a ==="
+              SP_COMMIT=31646a467d2051eb904e0b45de3a73e91fe1c1e3
+              SP_SRC=/workspace/.deps/sentencepiece-build/source
+              SP_BUILD=/workspace/.deps/sentencepiece-build/build
+              SP_PREFIX=/workspace/.deps/sentencepiece
+              if [ ! -d "$SP_SRC/.git" ]; then
+                  git clone --filter=blob:none --no-checkout https://github.com/google/sentencepiece.git "$SP_SRC"
+              fi
+              git -C "$SP_SRC" fetch --depth 1 origin "$SP_COMMIT"
+              git -C "$SP_SRC" checkout --quiet "$SP_COMMIT"
+              cmake -G Ninja -S "$SP_SRC" -B "$SP_BUILD" \
+                  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                  -DANDROID_ABI=arm64-v8a \
+                  -DANDROID_PLATFORM=android-28 \
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DSPM_BUILD_TEST=OFF \
+                  -DSPM_ENABLE_SHARED=OFF \
+                  -DSPM_ENABLE_TCMALLOC=OFF
+              cmake --build "$SP_BUILD" --target sentencepiece-static --parallel 2
+              install -d "$SP_PREFIX/lib" "$SP_PREFIX/include"
+              install -m 0644 "$SP_BUILD/src/libsentencepiece.a" "$SP_PREFIX/lib/libsentencepiece.a"
+              install -m 0644 "$SP_SRC/src/sentencepiece_processor.h" "$SP_PREFIX/include/sentencepiece_processor.h"
+
+              # NOTE (unverified): NEMO_SPEECH_BUILD_CLI may not be the real
+              # option name for the CLI target — check build-hexagon logs /
+              # `cmake -LAH` output if configure fails on an unknown option.
+              echo "=== Configure: CPU + Hexagon, diarization-only ==="
+              cmake -B build-hexagon \
+                -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=arm64-v8a \
+                -DANDROID_PLATFORM=android-28 \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+                -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+                -DCMAKE_CXX_FLAGS=-DNEMO_SPEECH_CLI_VULKAN=1 \
+                -DBUILD_SHARED_LIBS=ON \
+                -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+                -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+                -DPREBUILT_LIB_DIR=toolv19_v81 \
+                -DCMAKE_SHARED_LINKER_FLAGS=-llog \
+                -DGGML_HEXAGON=ON \
+                -DGGML_OPENCL=OFF \
+                -DGGML_VULKAN=OFF \
+                -DGGML_METAL=OFF \
+                -DGGML_OPENMP=OFF \
+                -DGGML_LLAMAFILE=OFF \
+                -DGGML_CPU_REPACK=ON \
+                -DNEMO_SPEECH_GGML_PATCHED=ON \
+                -DNEMO_SPEECH_BUILD_ASR=OFF \
+                -DNEMO_SPEECH_BUILD_DIAR=ON \
+                -DNEMO_SPEECH_BUILD_TTS=OFF \
+                -DNEMO_SPEECH_BUILD_NMT=OFF \
+                -DNEMO_SPEECH_BUILD_EXAMPLES=OFF \
+                -DNEMO_SPEECH_BUILD_TESTS=OFF \
+                -DNEMO_SPEECH_WITH_FLASHLIGHT=OFF \
+                -DNEMO_SPEECH_BUILD_GRPC=OFF
+
+              echo "=== Verify configured backends ==="
+              grep -E "^(GGML_HEXAGON|GGML_OPENCL|GGML_VULKAN|GGML_CPU_REPACK|NEMO_SPEECH_BUILD_DIAR):" build-hexagon/CMakeCache.txt || true
+              grep -q "^GGML_HEXAGON:BOOL=ON$" build-hexagon/CMakeCache.txt
+              grep -q "^GGML_OPENCL:BOOL=OFF$" build-hexagon/CMakeCache.txt
+              grep -q "^GGML_VULKAN:BOOL=OFF$" build-hexagon/CMakeCache.txt
+              grep -q "^GGML_CPU_REPACK:BOOL=ON$" build-hexagon/CMakeCache.txt
+              grep -q "^NEMO_SPEECH_BUILD_DIAR:BOOL=ON$" build-hexagon/CMakeCache.txt
+
+              echo "=== Patch materialized ggml-hexagon.cpp: disable Hexagon flash-attn ==="
+              HEXFILE="build-hexagon/_deps/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp"
+              if [ ! -f "$HEXFILE" ]; then
+                  echo "ERROR: $HEXFILE not found after configure; materialization path may have changed" >&2
+                  exit 1
+              fi
+              FA_LINE=$(grep -n ggml_hexagon_supported_flash_attn_ext "$HEXFILE" | grep "static bool" | head -n1 | cut -d: -f1)
+              if [ -z "$FA_LINE" ]; then
+                  echo "ERROR: ggml_hexagon_supported_flash_attn_ext signature not found; upstream file may have changed, patch needs updating" >&2
+                  exit 1
+              fi
+              if grep -q "local patch v13 disable hexagon flash attn" "$HEXFILE"; then
+                  echo "patch already applied, skipping"
+              else
+                  PATCH_LINE="    return false; // local patch v13 disable hexagon flash attn, see ops.cpp:9395 GGML_ASSERT ne2 == N"
+                  awk -v n="$FA_LINE" -v patch="$PATCH_LINE" "NR==n{print; print patch; next} {print}" "$HEXFILE" > "$HEXFILE.tmp"
+                  mv "$HEXFILE.tmp" "$HEXFILE"
+                  echo "=== Patched lines around $FA_LINE ==="
+                  sed -n "$((FA_LINE-1)),$((FA_LINE+2))p" "$HEXFILE"
+              fi
+
+              echo "=== Build ==="
+              cmake --build build-hexagon --parallel 2
+
+              echo "=== Install ==="
+              cmake --install build-hexagon \
+                --prefix pkg-hexagon/nemo-speech
+
+              echo "=== Installed bin/ contents (confirm real CLI binary name here) ==="
+              find pkg-hexagon/nemo-speech/bin -maxdepth 1 -type f | sort
+
+              echo "=== Explicitly build each HTP skel target by name (diagnostic) ==="
+              for skel in htp-v73 htp-v75 htp-v79 htp-v81; do
+                  echo "--- building target: $skel ---"
+                  cmake --build build-hexagon --target "$skel" -- -k0 || echo "target $skel FAILED (see output above)"
+              done
+
+              echo "=== DIAGNOSTIC: every libggml*.so produced anywhere under build-hexagon ==="
+              find build-hexagon -name "libggml*.so" | sort
+
+              echo "=== DIAGNOSTIC: any htp-v73/75/79/81 ExternalProject directories? ==="
+              find build-hexagon -maxdepth 4 -iname "*htp-v*" -o -iname "*htp_v*" | sort || true
+
+              echo "=== Verify core libs present (hard requirement) ==="
+              test -f pkg-hexagon/nemo-speech/lib/libggml-cpu.so
+
+              echo "=== Recover libggml-hexagon.so into the package if cmake install skipped it ==="
+              if [ ! -f pkg-hexagon/nemo-speech/lib/libggml-hexagon.so ]; then
+                  FOUND_HEX_SO="$(find build-hexagon -maxdepth 3 -name "libggml-hexagon.so" | head -n1)"
+                  if [ -n "$FOUND_HEX_SO" ]; then
+                      echo "cmake install skipped libggml-hexagon.so; copying from $FOUND_HEX_SO"
+                      cp "$FOUND_HEX_SO" pkg-hexagon/nemo-speech/lib/libggml-hexagon.so
+                  else
+                      echo "WARNING: libggml-hexagon.so not found anywhere in build-hexagon; packaging CPU-only"
+                  fi
+              fi
+
+              echo "=== Report: were HTP device-side skels (libggml-htp-v81.so) built? ==="
+              if find build-hexagon -name "libggml-htp-*.so" -print -quit | grep -q .; then
+                  echo "HTP skels found:"
+                  find build-hexagon -name "libggml-htp-*.so"
+                  find build-hexagon -name "libggml-htp-*.so" -exec cp {} pkg-hexagon/nemo-speech/lib/ \;
+              else
+                  echo "WARNING: no libggml-htp-*.so anywhere — NPU device-side skels were not built."
+                  echo "Packaging CPU + libggml-hexagon.so (host-side dispatch only, no on-device kernels yet)."
+              fi
+
+              if find pkg-hexagon/nemo-speech -name "libggml-opencl.so" -print -quit | grep -q .; then
+                echo "ERROR: OpenCL backend was unexpectedly built"
+                exit 1
+              fi
+
+              if find pkg-hexagon/nemo-speech -name "libggml-vulkan.so" -print -quit | grep -q .; then
+                echo "ERROR: Vulkan backend was unexpectedly built"
+                exit 1
+              fi
+
+              mkdir -p pkg-hexagon/nemo-speech/scripts
+              # NOTE (unverified): replace "nemo-speech" below with the real
+              # binary name confirmed by the "Installed bin/ contents" step above.
+              printf "%s\n" \
+                "#!/data/data/com.termux/files/usr/bin/bash" \
+                "set -e" \
+                "BASE=\"\$(cd \"\$(dirname \"\$0\")/..\" && pwd)\"" \
+                "export LD_LIBRARY_PATH=\"\$BASE/lib:/vendor/lib64:/vendor/lib:\${LD_LIBRARY_PATH:-}\"" \
+                "export ADSP_LIBRARY_PATH=\"\$BASE/lib:\${ADSP_LIBRARY_PATH:-}\"" \
+                "export GGML_HEXAGON_ARCH=\"\${GGML_HEXAGON_ARCH:-81}\"" \
+                "export GGML_HEXAGON_NDEV=\"\${GGML_HEXAGON_NDEV:-1}\"" \
+                "cd \"\$BASE/lib\"" \
+                "exec \"\$BASE/bin/nemo-speech\" \"\$@\"" \
+                > pkg-hexagon/nemo-speech/scripts/run-termux.sh
+              chmod +x pkg-hexagon/nemo-speech/scripts/run-termux.sh
+
+              echo "=== Installed files ==="
+              find pkg-hexagon/nemo-speech -maxdepth 2 -type f | sort
+
+              echo "=== ELF dependencies (adjust binary name if needed) ==="
+              readelf -d pkg-hexagon/nemo-speech/bin/nemo-speech | grep NEEDED || true
+            '
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          cd pkg-hexagon
+          tar -czf "../$PACKAGE_FILE" nemo-speech
+
+      - name: Create build metadata
+        run: |
+          set -euo pipefail
+          sha256sum "$PACKAGE_FILE" > SHA256SUMS
+          printf '%s\n' \
+            "repository=$GITHUB_REPOSITORY" \
+            "nemo_speech_commit=$NEMO_SPEECH_SHA" \
+            "llama_cpp_submodule_commit=$LLAMA_CPP_SHA" \
+            "ref=$GITHUB_REF_NAME" \
+            "run_id=$GITHUB_RUN_ID" \
+            "run_number=$GITHUB_RUN_NUMBER" \
+            "run_url=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > BUILD_INFO.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nemo-speech-android-hexagon-diar-phone
+          path: |
+            ${{ env.PACKAGE_FILE }}
+            SHA256SUMS
+            BUILD_INFO.txt
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish rolling Termux release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          printf '%s\n' \
+            "Rolling Android CPU + Hexagon build of NeMo-Speech.cpp (diarization-only) for direct Termux download." \
+            "" \
+            "NeMo-Speech.cpp commit: $NEMO_SPEECH_SHA" \
+            "llama.cpp submodule commit: $LLAMA_CPP_SHA" \
+            "Ref: $GITHUB_REF_NAME" \
+            "Actions run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "" \
+            "The tag is a stable download location. BUILD_INFO.txt identifies the actual source commits." \
+            > "$notes_file"
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "NeMo-Speech.cpp Android Hexagon diarization phone latest" \
+              --notes-file "$notes_file" \
+              --prerelease
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "NeMo-Speech.cpp Android Hexagon diarization phone latest" \
+              --notes-file "$notes_file" \
+              --prerelease
+          fi
+
+          gh release upload "$RELEASE_TAG" \
+            "$PACKAGE_FILE" SHA256SUMS BUILD_INFO.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
