@@ -39,7 +39,7 @@ on:
         required: false
         default: ""
       skels:
-        description: "要构建的 HTP skel（空格分隔）"
+        description: "参考用 skel 列表；实际构建目标取自该 pin 的 ggml-hexagon，缺失只警告"
         required: false
         default: "v73 v75 v79 v81 v85"
       opfilter:
@@ -293,17 +293,34 @@ jobs:
 
           # HTP skel 必须先建：install(FILES ${HTP_SKELS}) 不构成 build 依赖，
           # 这就是 v10/v11 "skel 从未被 build" 的真相。失败必须硬退出。
+          # 这个 pin 里到底有哪些 skel 目标，由 ggml-hexagon/CMakeLists.txt 决定：
+          # 旧 pin 只有 v73..v81，master 才加 v85。硬编码会撞 ninja unknown target。
+          # 直接从构建图里取；install(FILES ${HTP_SKELS}) 要的也正是这些。
+          AVAILABLE="$(ninja -C build-hexagon -t targets all 2>/dev/null | sed -n "s/^\(htp-v[0-9][0-9]*\):.*/\1/p" | sort -u | tr "\n" " ")"
+          echo "available skel targets: ${AVAILABLE:-<none>}"
+          if [ -z "$AVAILABLE" ]; then
+          echo "ERROR: 构建图里没有任何 htp-v* 目标，ggml-hexagon 没有启用"
+          exit 1
+          fi
           for s in $SKELS; do
-          echo "=== Building HTP skel target: htp-$s ==="
-          cmake --build build-hexagon --target "htp-$s" -- -k0
+          if ! echo " $AVAILABLE " | grep -q " htp-$s "; then
+          echo "WARNING: 这个 pin 里没有 htp-$s（上游版本差异），跳过"
+          fi
+          done
+          BUILT_SKELS=""
+          for t in $AVAILABLE; do
+          echo "=== Building HTP skel target: $t ==="
+          cmake --build build-hexagon --target "$t" -- -k0
+          s="${t#htp-}"
           # skel 落在 ggml/src/ggml-hexagon/ 下（ExternalProject 的 CMAKE_INSTALL_LIBDIR），
           # 不是 build-hexagon/ 根目录；用 find 以免布局变化时又误判。
           SKEL_SO="$(find build-hexagon -name "libggml-htp-$s.so" -print -quit)"
           if [ -z "$SKEL_SO" ]; then
-          echo "ERROR: htp-$s 构建完成但找不到 libggml-htp-$s.so"
+          echo "ERROR: $t 构建完成但找不到 libggml-htp-$s.so"
           exit 1
           fi
           echo "skel: $SKEL_SO"
+          BUILT_SKELS="$BUILT_SKELS $s"
           done
 
           echo "=== Build ==="
@@ -328,7 +345,7 @@ jobs:
           exit 1
           fi
           fi
-          for s in $SKELS; do
+          for s in $BUILT_SKELS; do
           if [ ! -f "$PKG/lib/libggml-htp-$s.so" ]; then
           echo "ERROR: skel libggml-htp-$s.so missing from package"
           exit 1
