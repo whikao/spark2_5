@@ -345,6 +345,21 @@ jobs:
           exit 1
           fi
           fi
+          # 这个 pin 里 cmake --install 只装 libggml*/libnemo_speech_asr* 和 CLI，
+          # hexagon 后端和 skel 都没有 install 规则（日志里 Installed files 只有 6 个），
+          # 不补齐的话包里等于没有 NPU。后端已在上面补，这里补 skel。
+          for s in $BUILT_SKELS; do
+          if [ ! -f "$PKG/lib/libggml-htp-$s.so" ]; then
+          SKEL_SO="$(find build-hexagon -name "libggml-htp-$s.so" -print -quit)"
+          if [ -z "$SKEL_SO" ]; then
+          echo "ERROR: 找不到 libggml-htp-$s.so，无法补进包"
+          exit 1
+          fi
+          echo "install 没装 skel，从 $SKEL_SO 复制"
+          cp "$SKEL_SO" "$PKG/lib/libggml-htp-$s.so"
+          fi
+          done
+          # 补完之后再做硬校验：缺任何一个都不许打包
           for s in $BUILT_SKELS; do
           if [ ! -f "$PKG/lib/libggml-htp-$s.so" ]; then
           echo "ERROR: skel libggml-htp-$s.so missing from package"
