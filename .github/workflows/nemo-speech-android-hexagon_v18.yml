@@ -1,4 +1,4 @@
-# version: v25
+# version: v26
 # llama.cpp test-backend-ops Android CPU + Hexagon build
 # Standalone diagnostic workflow (separate from nemo-speech-android-hexagon_v1..v18).
 #
@@ -118,6 +118,19 @@
 # does not misreport them as a missing dependency if libcdsprpc.so (or
 # anything else in this package) happens to NEED them.
 #
+# v25.1 fix (based on real CI log -- compilation succeeded fully this time,
+# all 4 HTP skels linked and installed, but the job still failed): "cp:
+# cannot create regular file 'pkg-tbo/libc++_shared.so': Permission denied".
+# Root cause: the earlier `find build-tbo -name "lib*.so"` step had already
+# copied a libc++_shared.so into pkg-tbo/ -- llama.cpp's own build/install
+# step stages a copy of the shared STL next to the test binaries for
+# convenience when ANDROID_STL=c++_shared, and that staged copy's file mode
+# lacks the write bit (inherited from however cmake/ninja created it).
+# `cp` cannot open an existing, non-writable destination file for writing
+# regardless of ownership, so the later authoritative copy from the NDK
+# tree failed outright. Fixed: `rm -f` the destination path immediately
+# before each NDK-lib cp, so the copy always lands on a fresh inode.
+#
 # Pinned to bd4f514db14d87fded667787a7a963bfbaa98e89 (2026-09-23) -- the same
 # llama.cpp commit used throughout v1-v18 -- so results are directly
 # comparable to everything tested so far on-device.
@@ -229,6 +242,7 @@ jobs:
                 NDK_LIB=$(find "$ANDROID_NDK_ROOT" -path "$NDK_LIB_PATTERN" -print -quit)
                 if [ -n "$NDK_LIB" ]; then
                   echo "Found: $NDK_LIB"
+                  rm -f "pkg-tbo/$(basename "$NDK_LIB")"
                   cp "$NDK_LIB" pkg-tbo/
                 else
                   echo "Not found for pattern: $NDK_LIB_PATTERN (may be a different NDK layout / not needed)"
