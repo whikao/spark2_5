@@ -45,30 +45,6 @@ jobs:
           echo "GGML_SHA=$(git -C ggml rev-parse HEAD)" >> "$GITHUB_ENV"
           git log -1 --format='crispasr %h %s'
 
-      - name: Write hexagon op-support patch script
-        run: |
-          cat > ci_patch_supports.py <<'PYEOF'
-          import pathlib, sys
-          p = pathlib.Path("ggml/src/ggml-hexagon/ggml-hexagon.cpp")
-          s = p.read_text()
-          if "MOSS-WORKAROUND" in s:
-              print("already patched"); sys.exit(0)
-          anchor = "    // reject ops that match the filter"
-          if anchor not in s:
-              print("anchor not found!"); sys.exit(3)
-          ins = (
-              "    // MOSS-WORKAROUND: CONT/REPEAT compute wrong values on v81 (SM8850);\n"
-              "    // let the scheduler route them to the CPU instead.\n"
-              "    if (op->op == GGML_OP_CONT || op->op == GGML_OP_REPEAT) {\n"
-              "        return false;\n"
-              "    }\n\n"
-          )
-          s = s.replace(anchor, ins + anchor, 1)
-          p.write_text(s)
-          print("patched supports_op: CONT/REPEAT rejected")
-          PYEOF
-          head -3 ci_patch_supports.py
-
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
@@ -88,9 +64,6 @@ jobs:
               echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
 
               rm -rf build-android pkg
-
-              echo "=== 让 CONT/REPEAT 不落在 HTP 上（v81 算错）==="
-              python3 ci_patch_supports.py || echo "!!! 补丁失败"
 
               echo "=== configure ==="
               cmake -S . -B build-android -G Ninja \
@@ -144,6 +117,9 @@ jobs:
                 printf "%s\n" "export LD_LIBRARY_PATH=\$BASE/lib:/vendor/lib64:/vendor/lib:\${LD_LIBRARY_PATH:-}"
                 printf "%s\n" "export ADSP_LIBRARY_PATH=\$BASE/lib:\${ADSP_LIBRARY_PATH:-}"
                 printf "%s\n" "cd \$BASE/lib || exit 2"
+                printf "%s\n" "# v81(SM8850) 上 CONT/REPEAT 的 HTP kernel 算错，默认交给 CPU；"
+                printf "%s\n" "# 用 GGML_HEXAGON_OPFILTER 环境变量可以覆盖或清空这一排除。"
+                printf "%s\n" "export GGML_HEXAGON_OPFILTER=\"\${GGML_HEXAGON_OPFILTER-CONT|REPEAT}\""
                 printf "%s\n" "exec \$BASE/bin/crispasr \"\$@\""
               } > pkg/crispasr.sh
               chmod +x pkg/crispasr.sh
