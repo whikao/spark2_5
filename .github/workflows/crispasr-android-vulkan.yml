@@ -69,6 +69,18 @@ jobs:
                 apt-get install -y glslc || \
                 echo "!!! apt 安装失败"
               command -v glslc || { echo "!!! 仍然找不到 glslc"; apt-cache search glslc | head -5; }
+
+              echo "=== SPIRV-Headers（Debian 包不带 CMake config，从源码装）==="
+              if [ ! -f /usr/local/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ]; then
+                rm -rf /tmp/spirv-headers
+                git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Headers /tmp/spirv-headers \
+                  || echo "!!! git clone 失败"
+                if [ -d /tmp/spirv-headers ]; then
+                  cmake -S /tmp/spirv-headers -B /tmp/spirv-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local >/dev/null
+                  cmake --build /tmp/spirv-headers/build --target install >/dev/null || echo "!!! SPIRV-Headers install 失败"
+                fi
+              fi
+              find /usr/local -name "SPIRV-HeadersConfig.cmake" 2>/dev/null | head -3
               ls /usr/include/vulkan/vulkan.h 2>/dev/null || echo "警告：找不到 vulkan headers"
 
               rm -rf build-android pkg
@@ -87,6 +99,7 @@ jobs:
                 -DCRISPASR_BUILD_TESTS=OFF \
                 -DCRISPASR_BUILD_SERVER=OFF \
                 -DCRISPASR_CURL=OFF \
+                -DCMAKE_PREFIX_PATH=/usr/local \
               || { echo "=== configure FAILED（Vulkan 依赖缺失？）==="; exit 4; }
 
               echo "=== build: crispasr ==="
