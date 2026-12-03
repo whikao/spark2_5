@@ -309,29 +309,6 @@ jobs:
           PYEOF
           grep -q "NEMO_SPEECH_THREADS" src/runtime/ggml/runtime.h
 
-          # is_host：把 hexagon 设备缓冲声明成 CPU 可直接访问，
-          # 这样调度器允许 CPU 在 HTP0 上执行被 DSP 拒掉的算子。
-          echo "=== Patch hexagon device buffer is_host -> true ==="
-          python3 - <<"PYEOF"
-          import pathlib, sys
-          p = pathlib.Path("build-hexagon/_deps/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp")
-          if not p.exists():
-              sys.exit(4)
-          s = p.read_text()
-          if "is_host_force" not in s:
-              old = ("static bool ggml_backend_hexagon_buffer_type_is_host(ggml_backend_buffer_type_t buft) {\n"
-                     "    return false;")
-              new = ("static bool ggml_backend_hexagon_buffer_type_is_host(ggml_backend_buffer_type_t buft) {\n"
-                     "    // is_host_force: allow the scheduler to run CPU ops directly on device memory\n"
-                     "    return true;")
-              if s.count(old) != 1:
-                  sys.exit(3)
-              s = s.replace(old, new)
-              p.write_text(s)
-          print("device buffer is_host forced to true")
-          PYEOF
-          grep -q "is_host_force" build-hexagon/_deps/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-
           echo "=== Configure: CPU + Hexagon, diarization-only ==="
           cmake -B build-hexagon \
           -G Ninja \
@@ -370,6 +347,30 @@ jobs:
           grep -q "GGML_VULKAN:BOOL=OFF" build-hexagon/CMakeCache.txt
           grep -q "GGML_OPENCL:BOOL=OFF" build-hexagon/CMakeCache.txt
           grep -q "NEMO_SPEECH_BUILD_DIAR:BOOL=ON" build-hexagon/CMakeCache.txt
+
+          # is_host：把 hexagon 设备缓冲声明成 CPU 可直接访问，
+          # 这样调度器允许 CPU 在 HTP0 上执行被 DSP 拒掉的算子。
+          echo "=== Patch hexagon device buffer is_host -> true ==="
+          python3 - <<"PYEOF"
+          import pathlib, sys
+          p = pathlib.Path("build-hexagon/_deps/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp")
+          if not p.exists():
+              sys.exit(4)
+          s = p.read_text()
+          if "is_host_force" not in s:
+              old = ("static bool ggml_backend_hexagon_buffer_type_is_host(ggml_backend_buffer_type_t buft) {\n"
+                     "    return false;")
+              new = ("static bool ggml_backend_hexagon_buffer_type_is_host(ggml_backend_buffer_type_t buft) {\n"
+                     "    // is_host_force: allow the scheduler to run CPU ops directly on device memory\n"
+                     "    return true;")
+              if s.count(old) != 1:
+                  sys.exit(3)
+              s = s.replace(old, new)
+              p.write_text(s)
+          print("device buffer is_host forced to true")
+          PYEOF
+          grep -q "is_host_force" build-hexagon/_deps/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+
 
           # HTP skel 必须先建：install(FILES ${HTP_SKELS}) 不构成 build 依赖，
           # 这就是 v10/v11 "skel 从未被 build" 的真相。失败必须硬退出。
