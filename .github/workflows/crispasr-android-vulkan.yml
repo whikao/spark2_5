@@ -72,11 +72,15 @@ jobs:
 
               echo "=== 把宿主机的 vulkan 头（含 vulkan.hpp）拷进 NDK sysroot ==="
               SYSROOT_INC="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
-              if [ -d /usr/include/vulkan ]; then
-                cp -rf /usr/include/vulkan "$SYSROOT_INC/" && echo "copied: $(ls $SYSROOT_INC/vulkan | head -5)"
-              else
-                echo "!!! /usr/include/vulkan 不存在"
-              fi
+              for d in vulkan vk_video; do
+                if [ -d "/usr/include/$d" ]; then
+                  cp -rf "/usr/include/$d" "$SYSROOT_INC/" && echo "copied $d: $(ls "$SYSROOT_INC/$d" | head -3 | tr '\n' ' ')"
+                else
+                  echo "!!! /usr/include/$d 不存在"
+                fi
+              done
+              # SPIRV-Headers 装到 /usr/local 后，clang 也需要能找到它的 include
+              [ -d /usr/local/include/spirv ] && echo "spirv headers present"
 
               echo "=== SPIRV-Headers（Debian 包不带 CMake config，从源码装）==="
               if [ ! -f /usr/local/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ]; then
