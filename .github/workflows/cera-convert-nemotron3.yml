@@ -23,6 +23,10 @@ on:
         description: "cera 仓库的 ref（转换脚本来源）"
         required: false
         default: main
+      tail_outtype:
+        description: "tail 层（nd.proj/nd.upsample/nd.classifier）的存储类型；NPU 需要 q8_0"
+        required: false
+        default: q8_0
 
 permissions:
   contents: write
@@ -73,12 +77,13 @@ jobs:
       - name: Convert to cera GGUF
         run: |
           set -euo pipefail
-          out="nemotron3-diarization-${{ inputs.outtype }}.gguf"
+          out="nemotron3-diarization-${{ inputs.outtype }}-tail${{ inputs.tail_outtype }}.gguf"
           python cera/scripts/nemotron3_diarization/convert.py \
             --safetensors model/model.safetensors \
             --nemo model/Nemotron-3-Diarization.nemo \
             --out "$out" \
-            --outtype "${{ inputs.outtype }}"
+            --outtype "${{ inputs.outtype }}" \
+            --tail-outtype "${{ inputs.tail_outtype }}"
           ls -l "$out"
           echo "GGUF=$out" >> "$GITHUB_ENV"
 
