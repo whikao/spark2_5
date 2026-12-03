@@ -1,4 +1,4 @@
-# NeMo-Speech.cpp Android CPU + Hexagon (diarization) — v19
+# NeMo-Speech.cpp Android CPU + Hexagon (diarization) — v23
 #
 # 与 v18 的差异（每条对应 nemo-hexagon-review.md 的一节）：
 #   1.1  不再 export GGML_HEXAGON_ARCH（写死 81 会同时改 skel 选择、DMA64 开关、
@@ -15,6 +15,31 @@
 #   2.8  不再设置已废弃的 GGML_HEXAGON_NDEV。
 #   2.9  timeout-minutes / concurrency / sentencepiece 缓存。
 #   2.10 changelog 不再塞进 YAML。
+#
+# v21（修 skel 加载失败 0x80000406 = AEE_EUNABLETOLOAD）：
+#   这个 pin 的 ggml-hexagon 把 skel URI 写死成裸文件名：
+#     snprintf(htp_uri, ..., "file:///libggml-htp-v%u.so?htp_iface_skel_handle_invoke&_modver=1.0", opt_arch);
+#   没有 lib_dir / GGML_HEXAGON_LIBHTP_DIR 支持（那是 master 才有的）。
+#   v18 的 run-termux.sh 里有 cd "$BASE/lib"，v19/v20 的 wrapper 把它删了 ——
+#   实测 v20 的包直接 0x80000406 打不开 session，而 v18 的包能打开（只是结果空）。
+#   所以 v21 把 cd 加回来，并把 ADSP_LIBRARY_PATH 改成不带尾冒号的形式。
+#
+# v23（只改一处：环境变量做不到的那个）：
+#   C) tensor_container.cpp 的 device_main_buft()：优先返回设备的 host 可见缓冲。
+#      现状（v22）下权重退到最后的 CPU 主缓冲，每个 op 都要往 HTP 拷一份，
+#      实测 real 2m10 / user 8m22，与纯 CPU 的 2m08 / 8m20 基本一致 —— 等于没卸载。
+#      改为优先 host 缓冲后权重进 HTP0-HOST：CPU 能直接读（回退合法）、DSP 可直接 DMA。
+#   环境变量能解决的两项保持不动：
+#      GGML_HEXAGON_HOSTBUF=1（pin 里 opt_hostbuf 默认 false）
+#      LD_LIBRARY_PATH=<pkg>/lib（ELF 没有 RPATH）
+#   skel 裸路径（需 cwd=lib）仍由 wrapper 的 cd 兜住，暂不改代码。
+#
+# v22（实测确认的根因修复，只需一个环境变量）：
+#   这个 pin(bd4f514) 里 `static bool opt_hostbuf = false;`（master 才改成 true），
+#   于是 ggml_backend_dev_host_buffer_type() 返回 NULL，权重只能落在 HTP0 设备内存；
+#   hexagon 不认领的算子（RESHAPE/conv…）在 CPU 上读不到那块内存 → abort 或静默 0 段。
+#   打开 GGML_HEXAGON_HOSTBUF=1 后权重可被 CPU 访问，实测四种配置全部 41 段（=CPU 基线）：
+#     hostbuf1_default / +ROPE / +NHVX=0 / 只留 MUL_MAT 上 NPU，都是 41。
 #
 # v20（在 v19 基础上加一条真正的根因修复，见 nemo-hexagon-review.md 第 1.0/1.5 节）：
 #   实测矩阵（SM8850/v81）证明：默认 NPU 崩在 ops.cpp:9395，排除单个算子后要么 SIGSEGV，
@@ -252,6 +277,52 @@ jobs:
           PYEOF
           grep -q "ggml_backend_dev_host_buffer_type" src/runtime/ggml/backend.cpp
 
+          # C) 权重放置：优先设备的 host 可见缓冲（HTP0-HOST）。
+          #    现状会退到最后的 CPU 主缓冲，每个 op 都要往 HTP 拷一份，
+          #    实测 real 2m10 vs 纯 CPU 2m08、user 8m22 vs 8m20 —— 等于没卸载。
+          #    改成 host 缓冲后：CPU 能直接读（回退合法）、DSP 可直接 DMA（不用搬）。
+          echo "=== Patch weight placement: prefer host buffer type ==="
+          python3 - <<"PYEOF"
+          import pathlib, sys
+          p = pathlib.Path("src/runtime/ggml/tensor_container.cpp")
+          s = p.read_text()
+          if "prefer_host_buft" not in s:
+              old = ("static ggml_backend_buffer_type_t\n"
+                     "device_main_buft(const buft_list_t& buft_list) {\n"
+                     "    GGML_ASSERT(!buft_list.empty());\n"
+                     "    for (const auto& cur : buft_list) {\n"
+                     "        if (cur.second == ggml_backend_dev_buffer_type(cur.first)) {\n"
+                     "            return cur.second;\n"
+                     "        }\n"
+                     "    }\n"
+                     "    return buft_list.back().second;  // CPU main is always last\n"
+                     "}")
+              new = ("static ggml_backend_buffer_type_t\n"
+                     "device_main_buft(const buft_list_t& buft_list) {\n"
+                     "    GGML_ASSERT(!buft_list.empty());\n"
+                     "    // prefer_host_buft: host-visible device buffer keeps weights readable by\n"
+                     "    // CPU while still being DMA-able by the accelerator.\n"
+                     "    for (const auto& cur : buft_list) {\n"
+                     "        ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(cur.first);\n"
+                     "        if (host && cur.second == host) {\n"
+                     "            return cur.second;\n"
+                     "        }\n"
+                     "    }\n"
+                     "    for (const auto& cur : buft_list) {\n"
+                     "        if (cur.second == ggml_backend_dev_buffer_type(cur.first)) {\n"
+                     "            return cur.second;\n"
+                     "        }\n"
+                     "    }\n"
+                     "    return buft_list.back().second;  // CPU main is always last\n"
+                     "}")
+              if s.count(old) != 1:
+                  sys.exit(3)
+              s = s.replace(old, new)
+              p.write_text(s)
+          print("weight placement patched (prefer host buft)")
+          PYEOF
+          grep -q "prefer_host_buft" src/runtime/ggml/tensor_container.cpp
+
           echo "=== Configure: CPU + Hexagon, diarization-only ==="
           cmake -B build-hexagon \
           -G Ninja \
@@ -384,12 +455,19 @@ jobs:
           #!/data/data/com.termux/files/usr/bin/bash
           set -e
           BASE="$(cd "$(dirname "$0")/.." && pwd)"
-          export LD_LIBRARY_PATH="$BASE/lib:/vendor/lib64:/vendor/lib:${LD_LIBRARY_PATH:-}"
-          export ADSP_LIBRARY_PATH="$BASE/lib:${ADSP_LIBRARY_PATH:-}"
+          export LD_LIBRARY_PATH="$BASE/lib:/vendor/lib64:/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          # 这个 pin 的 DSP 用裸文件名找 skel（file:///libggml-htp-vNN.so），
+          # 所以搜索路径和工作目录都要压在包内的 lib/ 上。
+          export ADSP_LIBRARY_PATH="$BASE/lib${ADSP_LIBRARY_PATH:+:$ADSP_LIBRARY_PATH}"
+          cd "$BASE/lib"
           # 故意不设 GGML_HEXAGON_ARCH：让 ggml-hexagon 用 htpdrv_get_arch() 自检。
           # 写死错的 arch 会同时改 skel 选择、DMA64 开关和 VTCM 预算，症状是静默错结果。
           export GGML_HEXAGON_OPFILTER="${GGML_HEXAGON_OPFILTER:-__OPFILTER__}"
-          # diarize 的默认设备在 build 时写死（默认 cpu，保证一定出结果）；
+          # 这个 pin 的 opt_hostbuf 默认 false：不打开就没有 host 缓冲类型，
+          # 权重只能钉在 HTP0 设备内存，hexagon 不认领的算子会 abort 或静默 0 段。
+          # 打开后实测与 CPU 基线一致（41 段）。
+          export GGML_HEXAGON_HOSTBUF="${GGML_HEXAGON_HOSTBUF:-1}"
+          # diarize 的默认设备在 build 时写死（本包默认 auto = Hexagon）；
           # 用户自己传的 --device 在 argv 里更靠后，会覆盖这个默认值。
           case "$1" in
           diarize)
