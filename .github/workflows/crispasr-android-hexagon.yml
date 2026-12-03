@@ -45,6 +45,27 @@ jobs:
           echo "GGML_SHA=$(git -C ggml rev-parse HEAD)" >> "$GITHUB_ENV"
           git log -1 --format='crispasr %h %s'
 
+      - name: Write fusion-disable patch script
+        run: |
+          cat > ci_patch_fusion.py <<'PYEOF'
+          import pathlib, sys
+          p = pathlib.Path("ggml/src/ggml-hexagon/htp-fusion.cpp")
+          s = p.read_text()
+          marker = "MOSS-WORKAROUND"
+          anchor = "static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {"
+          if marker in s:
+              print("already patched")
+              sys.exit(0)
+          i = s.find(anchor)
+          if i < 0:
+              print("anchor not found!"); sys.exit(3)
+          j = s.find("{", i) + 1
+          s = s[:j] + "\n    return false; // MOSS-WORKAROUND: MUL_MAT+ADD fusion yields wrong logits on v81 (SM8850)\n" + s[j:]
+          p.write_text(s)
+          print("patched fuse_mul_mat_add -> disabled")
+          PYEOF
+          head -5 ci_patch_fusion.py
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
@@ -65,6 +86,9 @@ jobs:
 
               rm -rf build-android pkg
 
+              echo "=== 禁用 MUL_MAT+ADD 融合（v81 上算错）==="
+              python3 ci_patch_fusion.py || echo "!!! 融合补丁失败"
+
               echo "=== configure ==="
               cmake -S . -B build-android -G Ninja \
                 -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
@@ -79,7 +103,7 @@ jobs:
                 -DPREBUILT_LIB_DIR="toolv21_v81" \
                 -DGGML_NATIVE=OFF \
                 -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2+sme2" \
-                -DGGML_OPENMP=OFF \
+                -DGGML_OPENMP=ON \
                 -DCRISPASR_BUILD_TESTS=OFF \
                 -DCRISPASR_BUILD_SERVER=OFF \
                 -DCRISPASR_CURL=OFF \
