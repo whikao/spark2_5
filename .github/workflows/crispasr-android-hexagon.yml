@@ -112,23 +112,11 @@ jobs:
               ls -lh pkg/bin pkg/lib
 
               {
-                printf "%s\n" "#!/usr/bin/env bash"
-                printf "%s\n" "BASE=\$(cd \$(dirname \$0) && pwd)"
-                printf "%s\n" "export LD_LIBRARY_PATH=\$BASE/lib:/vendor/lib64:/vendor/lib:\${LD_LIBRARY_PATH:-}"
-                printf "%s\n" "export ADSP_LIBRARY_PATH=\$BASE/lib:\${ADSP_LIBRARY_PATH:-}"
-                printf "%s\n" "cd \$BASE/lib || exit 2"
-                printf "%s\n" "# v81(SM8850) 上 CONT/REPEAT 的 HTP kernel 算错，默认交给 CPU；"
-                printf "%s\n" "# 用 GGML_HEXAGON_OPFILTER 环境变量可以覆盖或清空这一排除。"
-                printf "%s\n" "export GGML_HEXAGON_OPFILTER=\"\${GGML_HEXAGON_OPFILTER-CONT|REPEAT}\""
-                printf "%s\n" "exec \$BASE/bin/crispasr \"\$@\""
-              } > pkg/crispasr.sh
-              chmod +x pkg/crispasr.sh
-
-              {
                 printf "crispasr commit: %s\n" "$CRISPASR_SHA"
                 printf "ggml commit:     %s\n" "$GGML_SHA"
                 printf "GGML_HEXAGON:    ON\n"
-                printf "run:             ./crispasr.sh --backend moss-diarize -m <moss.gguf> -f in.wav\n"
+                printf "run (all env vars visible on one line):\n"
+                printf "  cd lib && LD_LIBRARY_PATH=$PWD:/vendor/lib64:/vendor/lib ADSP_LIBRARY_PATH=$PWD GGML_HEXAGON_OPFILTER=\"CONT|REPEAT\" ../bin/crispasr --backend moss-diarize -m moss.gguf -f in.wav -t 8 -osrt\n"
               } > pkg/BUILD_INFO.txt
             '
 
