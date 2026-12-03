@@ -89,6 +89,7 @@ jobs:
                 -DGGML_HEXAGON=$HEXFLAG \
                 -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
                 -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+                -DPREBUILT_LIB_DIR="toolv21_v81" \
               || { echo "=== configure FAILED ==="; tail -80 CMakeFiles/CMakeError.log 2>/dev/null || true; exit 4; }
 
               echo "=== 可用 target（找 audiocpp_cli / skel）==="
