@@ -45,26 +45,29 @@ jobs:
           echo "GGML_SHA=$(git -C ggml rev-parse HEAD)" >> "$GITHUB_ENV"
           git log -1 --format='crispasr %h %s'
 
-      - name: Write fusion-disable patch script
+      - name: Write hexagon op-support patch script
         run: |
-          cat > ci_patch_fusion.py <<'PYEOF'
+          cat > ci_patch_supports.py <<'PYEOF'
           import pathlib, sys
-          p = pathlib.Path("ggml/src/ggml-hexagon/htp-fusion.cpp")
+          p = pathlib.Path("ggml/src/ggml-hexagon/ggml-hexagon.cpp")
           s = p.read_text()
-          marker = "MOSS-WORKAROUND"
-          anchor = "static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {"
-          if marker in s:
-              print("already patched")
-              sys.exit(0)
-          i = s.find(anchor)
-          if i < 0:
+          if "MOSS-WORKAROUND" in s:
+              print("already patched"); sys.exit(0)
+          anchor = "    // reject ops that match the filter"
+          if anchor not in s:
               print("anchor not found!"); sys.exit(3)
-          j = s.find("{", i) + 1
-          s = s[:j] + "\n    return false; // MOSS-WORKAROUND: MUL_MAT+ADD fusion yields wrong logits on v81 (SM8850)\n" + s[j:]
+          ins = (
+              "    // MOSS-WORKAROUND: CONT/REPEAT compute wrong values on v81 (SM8850);\n"
+              "    // let the scheduler route them to the CPU instead.\n"
+              "    if (op->op == GGML_OP_CONT || op->op == GGML_OP_REPEAT) {\n"
+              "        return false;\n"
+              "    }\n\n"
+          )
+          s = s.replace(anchor, ins + anchor, 1)
           p.write_text(s)
-          print("patched fuse_mul_mat_add -> disabled")
+          print("patched supports_op: CONT/REPEAT rejected")
           PYEOF
-          head -5 ci_patch_fusion.py
+          head -3 ci_patch_supports.py
 
       - name: Build (Snapdragon toolchain image)
         run: |
@@ -86,8 +89,8 @@ jobs:
 
               rm -rf build-android pkg
 
-              echo "=== 禁用 MUL_MAT+ADD 融合（v81 上算错）==="
-              python3 ci_patch_fusion.py || echo "!!! 融合补丁失败"
+              echo "=== 让 CONT/REPEAT 不落在 HTP 上（v81 算错）==="
+              python3 ci_patch_supports.py || echo "!!! 补丁失败"
 
               echo "=== configure ==="
               cmake -S . -B build-android -G Ninja \
