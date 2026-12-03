@@ -1,4 +1,4 @@
-# NeMo-Speech.cpp Android CPU + Hexagon (diarization) — v23
+# NeMo-Speech.cpp Android CPU + Hexagon (diarization) — v22
 #
 # 与 v18 的差异（每条对应 nemo-hexagon-review.md 的一节）：
 #   1.1  不再 export GGML_HEXAGON_ARCH（写死 81 会同时改 skel 选择、DMA64 开关、
@@ -23,16 +23,6 @@
 #   v18 的 run-termux.sh 里有 cd "$BASE/lib"，v19/v20 的 wrapper 把它删了 ——
 #   实测 v20 的包直接 0x80000406 打不开 session，而 v18 的包能打开（只是结果空）。
 #   所以 v21 把 cd 加回来，并把 ADSP_LIBRARY_PATH 改成不带尾冒号的形式。
-#
-# v23（只改一处：环境变量做不到的那个）：
-#   C) tensor_container.cpp 的 device_main_buft()：优先返回设备的 host 可见缓冲。
-#      现状（v22）下权重退到最后的 CPU 主缓冲，每个 op 都要往 HTP 拷一份，
-#      实测 real 2m10 / user 8m22，与纯 CPU 的 2m08 / 8m20 基本一致 —— 等于没卸载。
-#      改为优先 host 缓冲后权重进 HTP0-HOST：CPU 能直接读（回退合法）、DSP 可直接 DMA。
-#   环境变量能解决的两项保持不动：
-#      GGML_HEXAGON_HOSTBUF=1（pin 里 opt_hostbuf 默认 false）
-#      LD_LIBRARY_PATH=<pkg>/lib（ELF 没有 RPATH）
-#   skel 裸路径（需 cwd=lib）仍由 wrapper 的 cd 兜住，暂不改代码。
 #
 # v22（实测确认的根因修复，只需一个环境变量）：
 #   这个 pin(bd4f514) 里 `static bool opt_hostbuf = false;`（master 才改成 true），
@@ -276,52 +266,6 @@ jobs:
           print("weight placement patched (host buffer type)")
           PYEOF
           grep -q "ggml_backend_dev_host_buffer_type" src/runtime/ggml/backend.cpp
-
-          # C) 权重放置：优先设备的 host 可见缓冲（HTP0-HOST）。
-          #    现状会退到最后的 CPU 主缓冲，每个 op 都要往 HTP 拷一份，
-          #    实测 real 2m10 vs 纯 CPU 2m08、user 8m22 vs 8m20 —— 等于没卸载。
-          #    改成 host 缓冲后：CPU 能直接读（回退合法）、DSP 可直接 DMA（不用搬）。
-          echo "=== Patch weight placement: prefer host buffer type ==="
-          python3 - <<"PYEOF"
-          import pathlib, sys
-          p = pathlib.Path("src/runtime/ggml/tensor_container.cpp")
-          s = p.read_text()
-          if "prefer_host_buft" not in s:
-              old = ("static ggml_backend_buffer_type_t\n"
-                     "device_main_buft(const buft_list_t& buft_list) {\n"
-                     "    GGML_ASSERT(!buft_list.empty());\n"
-                     "    for (const auto& cur : buft_list) {\n"
-                     "        if (cur.second == ggml_backend_dev_buffer_type(cur.first)) {\n"
-                     "            return cur.second;\n"
-                     "        }\n"
-                     "    }\n"
-                     "    return buft_list.back().second;  // CPU main is always last\n"
-                     "}")
-              new = ("static ggml_backend_buffer_type_t\n"
-                     "device_main_buft(const buft_list_t& buft_list) {\n"
-                     "    GGML_ASSERT(!buft_list.empty());\n"
-                     "    // prefer_host_buft: host-visible device buffer keeps weights readable by\n"
-                     "    // CPU while still being DMA-able by the accelerator.\n"
-                     "    for (const auto& cur : buft_list) {\n"
-                     "        ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(cur.first);\n"
-                     "        if (host && cur.second == host) {\n"
-                     "            return cur.second;\n"
-                     "        }\n"
-                     "    }\n"
-                     "    for (const auto& cur : buft_list) {\n"
-                     "        if (cur.second == ggml_backend_dev_buffer_type(cur.first)) {\n"
-                     "            return cur.second;\n"
-                     "        }\n"
-                     "    }\n"
-                     "    return buft_list.back().second;  // CPU main is always last\n"
-                     "}")
-              if s.count(old) != 1:
-                  sys.exit(3)
-              s = s.replace(old, new)
-              p.write_text(s)
-          print("weight placement patched (prefer host buft)")
-          PYEOF
-          grep -q "prefer_host_buft" src/runtime/ggml/tensor_container.cpp
 
           echo "=== Configure: CPU + Hexagon, diarization-only ==="
           cmake -B build-hexagon \
