@@ -1,0 +1,155 @@
+# 把 nvidia/Nemotron-3-Diarization 转成 cera 能读的 GGUF
+#
+# 为什么需要这个：NeMo-Speech.cpp / HF 官方发的是 NeMo schema 的 GGUF
+#   sortformer.encoder.*  sortformer.preprocessor.*  sortformer.version=v3
+# 而 cera 的 Sortformer/Nemotron-3 加载器要的是另一套：
+#   sortformer.mel.*  sortformer.stream.*  sortformer.tf_*（并且断言具体数值）
+# 张量命名也不同，所以不能靠补元数据，必须用它自己的 convert.py 重新导出。
+#
+# cera 的 --npu 还要求模型是 --outtype q8_0 导出的（tail 层 q8_0）。
+#
+# 产出：nemotron3-diarization-q8_0.gguf（约 107MB），同时上传 artifact 和 rolling release。
+
+name: Convert Nemotron-3-Diarization to cera GGUF
+
+on:
+  workflow_dispatch:
+    inputs:
+      outtype:
+        description: "量化类型（npu 需要 q8_0）"
+        required: false
+        default: q8_0
+      cera_ref:
+        description: "cera 仓库的 ref（转换脚本来源）"
+        required: false
+        default: main
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: cera-nemotron3-gguf-latest
+  HF_REPO: nvidia/Nemotron-3-Diarization
+
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout cera (conversion scripts)
+        uses: actions/checkout@v4
+        with:
+          repository: hyeons-lab/cera
+          ref: ${{ inputs.cera_ref }}
+          path: cera
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install conversion dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          # CPU-only torch：转换只做张量搬运和量化，不需要 CUDA
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install safetensors numpy pyyaml gguf
+          python -c "import torch, safetensors, gguf, numpy, yaml; print('deps ok, torch', torch.__version__)"
+
+      - name: Download the checkpoint from Hugging Face
+        run: |
+          set -euo pipefail
+          mkdir -p model
+          base="https://huggingface.co/${HF_REPO}/resolve/main"
+          for f in model.safetensors Nemotron-3-Diarization.nemo config.json processor_config.json; do
+            echo "downloading $f"
+            curl -fL --retry 3 --retry-delay 2 -o "model/$f" "$base/$f"
+          done
+          ls -l model
+
+      - name: Convert to cera GGUF
+        run: |
+          set -euo pipefail
+          out="nemotron3-diarization-${{ inputs.outtype }}.gguf"
+          python cera/scripts/nemotron3_diarization/convert.py \
+            --safetensors model/model.safetensors \
+            --nemo model/Nemotron-3-Diarization.nemo \
+            --out "$out" \
+            --outtype "${{ inputs.outtype }}"
+          ls -l "$out"
+          echo "GGUF=$out" >> "$GITHUB_ENV"
+
+      - name: Verify the GGUF metadata (cera schema, not NeMo's)
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import struct, sys
+          path = __import__('os').environ['GGUF']
+          b = open(path, 'rb').read()
+          assert b[:4] == b'GGUF', 'not a GGUF'
+          (nkv,) = struct.unpack_from('<Q', b, 16)
+          p, keys = 24, {}
+          def rs(p):
+              (n,) = struct.unpack_from('<Q', b, p); p += 8
+              return b[p:p+n], p+n
+          for _ in range(nkv):
+              k, p = rs(p)
+              (t,) = struct.unpack_from('<I', b, p); p += 4
+              if t == 8:
+                  v, p = rs(p)
+                  keys[k.decode()] = v.decode('utf-8', 'replace')
+              elif t == 9:
+                  (et,) = struct.unpack_from('<I', b, p); p += 4
+                  (c,) = struct.unpack_from('<Q', b, p); p += 8
+                  if et == 8:
+                      for _ in range(c):
+                          _, p = rs(p)
+                  else:
+                      p += {0:1,1:1,2:2,3:2,4:4,5:4,6:4,7:1,10:8,11:8,12:8}[et] * c
+              else:
+                  p += {0:1,1:1,2:2,3:2,4:4,5:4,6:4,7:1,10:8,11:8,12:8}[t]
+          need = ['sortformer.mel.normalize', 'sortformer.mel.n_fft', 'sortformer.stream.fifo_len',
+                  'sortformer.tf_layer_count', 'sortformer.sample_rate']
+          print('architecture =', keys.get('general.architecture'))
+          for k in need:
+              print(f'  {k} = {keys.get(k, "<MISSING>")}')
+          missing = [k for k in need if k not in keys]
+          if missing:
+              sys.exit('missing cera keys: ' + ', '.join(missing))
+          print('cera schema OK')
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cera-nemotron3-gguf
+          path: ${{ env.GGUF }}
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          printf '%s\n' \
+            "cera-format GGUF for Nemotron-3-Diarization (converted from ${HF_REPO})." \
+            "" \
+            "Use on device:" \
+            "  cera diarize --diarizer nemotron3 --model ${GGUF} --audio in.wav --npu --json" \
+            "" \
+            "cera ref: ${{ inputs.cera_ref }}  outtype: ${{ inputs.outtype }}" \
+            "run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            > "$notes"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "cera Nemotron-3-Diarization GGUF (latest)" --notes-file "$notes" --prerelease
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "cera Nemotron-3-Diarization GGUF (latest)" --notes-file "$notes" --prerelease
+          fi
+          gh release upload "$RELEASE_TAG" "$GGUF" --repo "$GITHUB_REPOSITORY" --clobber
