@@ -336,7 +336,7 @@ jobs:
           echo "=== Hard checks (no silent degradation) ==="
           test -f "$PKG/lib/libggml-cpu.so"
           if [ ! -f "$PKG/lib/libggml-hexagon.so" ]; then
-          FOUND_HEX_SO="$(find build-hexagon -maxdepth 3 -name libggml-hexagon.so | head -n1)"
+          FOUND_HEX_SO="$(find build-hexagon -maxdepth 3 -name libggml-hexagon.so -print -quit)"
           if [ -n "$FOUND_HEX_SO" ]; then
           echo "WARNING: install skipped libggml-hexagon.so, copying from $FOUND_HEX_SO"
           cp "$FOUND_HEX_SO" "$PKG/lib/libggml-hexagon.so"
@@ -366,11 +366,13 @@ jobs:
           exit 1
           fi
           done
-          if find "$PKG" -name "libggml-vulkan.so" -print -quit | grep -q .; then
+          VK_SO="$(find "$PKG" -name "libggml-vulkan.so" -print -quit)"
+          if [ -n "$VK_SO" ]; then
           echo "ERROR: Vulkan backend was unexpectedly built"
           exit 1
           fi
-          if find "$PKG" -name "libggml-opencl.so" -print -quit | grep -q .; then
+          CL_SO="$(find "$PKG" -name "libggml-opencl.so" -print -quit)"
+          if [ -n "$CL_SO" ]; then
           echo "ERROR: OpenCL backend was unexpectedly built"
           exit 1
           fi
@@ -491,7 +493,9 @@ jobs:
           test -f pkg-hexagon/nemo-speech/libexec/nemo-speech-core
           test -x pkg-hexagon/nemo-speech/scripts/selftest.sh
           tar -czf "$PACKAGE_FILE" -C pkg-hexagon nemo-speech
-          tar -tzf "$PACKAGE_FILE" | head -40
+          # 不要用 head：它提前关闭管道，tar 会 "write error" 并以 2 退出，
+          # 在 set -o pipefail 下整步失败（上一轮就是死在这里）。
+          tar -tzf "$PACKAGE_FILE" | sed -n "1,40p"
 
       - name: Create build metadata
         run: |
