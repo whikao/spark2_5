@@ -17,6 +17,10 @@ on:
         description: "开启 ggml-hexagon（1=开，0=纯 CPU）"
         required: false
         default: "1"
+      openmp:
+        description: "开启 OpenMP（1=开，并把 NDK 的 libomp.so 打进包；0=关）"
+        required: false
+        default: "1"
       dump_cmake:
         description: "失败时打印 CMakeCache/日志（1=开）"
         required: false
@@ -63,6 +67,7 @@ jobs:
             -e HEXAGON_IN="${{ inputs.hexagon }}" \
             -e AUDIOCPP_SHA="${{ env.AUDIOCPP_SHA }}" \
             -e DUMP_CMAKE="${{ inputs.dump_cmake }}" \
+            -e OPENMP_IN="${{ inputs.openmp }}" \
             ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
             bash -lc '
               set -euo pipefail
@@ -77,6 +82,10 @@ jobs:
               if [ "$HEXAGON_IN" = "1" ]; then HEXFLAG=ON; fi
               echo "GGML_HEXAGON=$HEXFLAG"
 
+              OMPFLAG=OFF
+              if [ "$OPENMP_IN" = "1" ]; then OMPFLAG=ON; fi
+              echo "GGML_OPENMP=$OMPFLAG"
+
               rm -rf build-android pkg
 
               echo "=== configure ==="
@@ -90,7 +99,7 @@ jobs:
                 -DGGML_NATIVE=OFF \
                 -DENGINE_ENABLE_NATIVE_CPU=OFF \
                 -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2" \
-                -DGGML_OPENMP=OFF \
+                -DGGML_OPENMP=$OMPFLAG \
                 -DGGML_CPU_ALL_VARIANTS=OFF \
                 -DGGML_HEXAGON=$HEXFLAG \
                 -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
@@ -115,7 +124,11 @@ jobs:
               cp build-android/bin/audiocpp_cli pkg/bin/ 2>/dev/null || find build-android -name audiocpp_cli -type f -exec cp {} pkg/bin/ \;
               find build-android -name "libggml-htp-v*.so" -type f -exec cp {} pkg/lib/ \; 2>/dev/null || true
               find build-android -name "libc++_shared.so" -type f -exec cp {} pkg/lib/ \; 2>/dev/null || true
-              find "$ANDROID_NDK_ROOT" -path "*/aarch64/libomp.so" -type f -exec cp {} pkg/lib/ \; 2>/dev/null || true
+              if [ "$OMPFLAG" = "ON" ]; then
+                OMPLIB=$(find "$ANDROID_NDK_ROOT" -path "*/linux/aarch64/libomp.so" -type f 2>/dev/null | head -1)
+                echo "libomp: ${OMPLIB:-（未找到！）}"
+                [ -n "$OMPLIB" ] && cp "$OMPLIB" pkg/lib/ && echo "已打包 $(basename "$OMPLIB")"
+              fi
 
               echo "=== 瘦身 ==="
               STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name "llvm-strip" -type f 2>/dev/null | head -1)
