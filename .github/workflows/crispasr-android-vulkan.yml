@@ -76,7 +76,7 @@ jobs:
                 git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Headers /tmp/spirv-headers \
                   || echo "!!! git clone 失败"
                 if [ -d /tmp/spirv-headers ]; then
-                  cmake -S /tmp/spirv-headers -B /tmp/spirv-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local >/dev/null
+                  cmake -S /tmp/spirv-headers -B /tmp/spirv-headers/build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr/local >/dev/null
                   cmake --build /tmp/spirv-headers/build --target install >/dev/null || echo "!!! SPIRV-Headers install 失败"
                 fi
               fi
