@@ -1,4 +1,4 @@
-# NeMo-Speech.cpp Android CPU + Hexagon (diarization) — v25
+# NeMo-Speech.cpp Android CPU + Hexagon (diarization) — v26
 #
 # 与 v18 的差异（每条对应 nemo-hexagon-review.md 的一节）：
 #   1.1  不再 export GGML_HEXAGON_ARCH（写死 81 会同时改 skel 选择、DMA64 开关、
@@ -24,14 +24,14 @@
 #   实测 v20 的包直接 0x80000406 打不开 session，而 v18 的包能打开（只是结果空）。
 #   所以 v21 把 cd 加回来，并把 ADSP_LIBRARY_PATH 改成不带尾冒号的形式。
 #
-# v25（实验：让 CPU 能直接在设备缓冲上执行回退算子）：
-#   pin 里 ggml_backend_hexagon_buffer_type_is_host() 硬编码 return false，
-#   于是调度器永远只会往 CPU 拷，绝不在 HTP0 上执行 CPU 算子 → 权重只能二选一：
-#   放设备内存（快、结果错）或放 CPU（慢、结果对）。
-#   这块内存本身是 ION 缓冲、进程里 mmap 过，把 is_host 改成 true 后：
-#   权重留在设备内存，被 DSP 拒掉的算子由 CPU 就地读同一块内存。
-#   风险：DSP 写完后 CPU 直接读可能缺 cache 失效（就是 whisper 那边怀疑的 DMA 可见性问题）。
-#   用法：必须配 GGML_HEXAGON_HOSTBUF=0（让权重走设备缓冲）。
+# v26（让"NPU 算不了的"能顺利交给 CPU）：
+#   主运行路径已经是 sched_managed（中间激活由调度器分配、可拷贝），堵点只剩
+#   "named" 张量——权重和声明输入共用同一个 device_main_buft。
+#   HOSTBUF=0 时 input.mel 这类输入也被放进设备内存，它的 RESHAPE 就只能由 DSP 执行，
+#   一旦 excluded 就 abort（实测 "input.mel (reshaped) ... RESHAPE"）。
+#   补丁：名字以 input. 开头的张量固定落在 CPU 主缓冲（很小，拷一次即可），
+#   权重仍留在设备内存（DSP 本地，快），回退算子由调度器拷贝后交给 CPU。
+#   配合 GGML_HEXAGON_HOSTBUF=0 使用。
 #
 # v24（streaming 提速：用满 CPU 核数）：
 #   src/runtime/ggml/runtime.h 里 `int n_threads = 4;` 是写死的（用户机器 8 核），
@@ -309,6 +309,31 @@ jobs:
           PYEOF
           grep -q "NEMO_SPEECH_THREADS" src/runtime/ggml/runtime.h
 
+          # input.* 固定放 CPU：这些是宿主端产生的数据，量小；
+          # 放在设备内存会把它们的算子钉死在 DSP 上，导致回退无处可去。
+          echo "=== Patch named input tensors to CPU buft ==="
+          python3 - <<"PYEOF"
+          import pathlib, sys
+          p = pathlib.Path("src/runtime/ggml/tensor_container.cpp")
+          s = p.read_text()
+          if "input_cpu_buft" not in s:
+              old = ("    ggml_backend_buffer_type_t buft = device_main_buft(buft_list);\n"
+                     "    // Optional placement diagnostic.")
+              new = ("    ggml_backend_buffer_type_t buft = device_main_buft(buft_list);\n"
+                     "    // input_cpu_buft: host-produced inputs stay in CPU memory so that any\n"
+                     "    // op the accelerator declines can still run, by copy, on the CPU.\n"
+                     "    if (name.rfind(\"input.\", 0) == 0) {\n"
+                     "        buft = buft_list.back().second;\n"
+                     "    }\n"
+                     "    // Optional placement diagnostic.")
+              if s.count(old) != 1:
+                  sys.exit(3)
+              s = s.replace(old, new, 1)
+              p.write_text(s)
+          print("input tensors pinned to CPU buft")
+          PYEOF
+          grep -q "input_cpu_buft" src/runtime/ggml/tensor_container.cpp
+
           echo "=== Configure: CPU + Hexagon, diarization-only ==="
           cmake -B build-hexagon \
           -G Ninja \
@@ -347,30 +372,6 @@ jobs:
           grep -q "GGML_VULKAN:BOOL=OFF" build-hexagon/CMakeCache.txt
           grep -q "GGML_OPENCL:BOOL=OFF" build-hexagon/CMakeCache.txt
           grep -q "NEMO_SPEECH_BUILD_DIAR:BOOL=ON" build-hexagon/CMakeCache.txt
-
-          # is_host：把 hexagon 设备缓冲声明成 CPU 可直接访问，
-          # 这样调度器允许 CPU 在 HTP0 上执行被 DSP 拒掉的算子。
-          echo "=== Patch hexagon device buffer is_host -> true ==="
-          python3 - <<"PYEOF"
-          import pathlib, sys
-          p = pathlib.Path("build-hexagon/_deps/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp")
-          if not p.exists():
-              sys.exit(4)
-          s = p.read_text()
-          if "is_host_force" not in s:
-              old = ("static bool ggml_backend_hexagon_buffer_type_is_host(ggml_backend_buffer_type_t buft) {\n"
-                     "    return false;")
-              new = ("static bool ggml_backend_hexagon_buffer_type_is_host(ggml_backend_buffer_type_t buft) {\n"
-                     "    // is_host_force: allow the scheduler to run CPU ops directly on device memory\n"
-                     "    return true;")
-              if s.count(old) != 1:
-                  sys.exit(3)
-              s = s.replace(old, new)
-              p.write_text(s)
-          print("device buffer is_host forced to true")
-          PYEOF
-          grep -q "is_host_force" build-hexagon/_deps/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-
 
           # HTP skel 必须先建：install(FILES ${HTP_SKELS}) 不构成 build 依赖，
           # 这就是 v10/v11 "skel 从未被 build" 的真相。失败必须硬退出。
