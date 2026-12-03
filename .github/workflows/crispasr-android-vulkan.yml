@@ -62,11 +62,13 @@ jobs:
 
               echo "=== 安装 Vulkan 构建依赖（glslc / headers / spirv）==="
               export DEBIAN_FRONTEND=noninteractive
-              apt-get update -qq || true
-              apt-get install -y -qq libvulkan-dev glslang-tools spirv-tools shaderc vulkan-headers 2>/dev/null \
-                || apt-get install -y -qq libvulkan-dev glslang-tools 2>/dev/null \
-                || echo "!!! apt 安装失败，继续尝试（镜像可能已自带）"
-              command -v glslc || echo "警告：找不到 glslc"
+              echo "--- apt-get update ---"
+              apt-get update || echo "!!! apt update 失败（网络受限？）"
+              echo "--- apt-get install glslc spirv-headers ---"
+              apt-get install -y glslc spirv-headers libvulkan-dev glslang-tools || \
+                apt-get install -y glslc || \
+                echo "!!! apt 安装失败"
+              command -v glslc || { echo "!!! 仍然找不到 glslc"; apt-cache search glslc | head -5; }
               ls /usr/include/vulkan/vulkan.h 2>/dev/null || echo "警告：找不到 vulkan headers"
 
               rm -rf build-android pkg
@@ -80,7 +82,7 @@ jobs:
                 -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
                 -DGGML_VULKAN=ON \
                 -DGGML_NATIVE=OFF \
-                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2" \
+                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2+sme2" \
                 -DGGML_OPENMP=OFF \
                 -DCRISPASR_BUILD_TESTS=OFF \
                 -DCRISPASR_BUILD_SERVER=OFF \
