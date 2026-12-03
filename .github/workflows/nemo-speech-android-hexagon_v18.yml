@@ -1,4 +1,4 @@
-# NeMo-Speech.cpp Android CPU + Hexagon (diarization) — v24
+# NeMo-Speech.cpp Android CPU + Hexagon (diarization) — v25
 #
 # 与 v18 的差异（每条对应 nemo-hexagon-review.md 的一节）：
 #   1.1  不再 export GGML_HEXAGON_ARCH（写死 81 会同时改 skel 选择、DMA64 开关、
@@ -23,6 +23,15 @@
 #   v18 的 run-termux.sh 里有 cd "$BASE/lib"，v19/v20 的 wrapper 把它删了 ——
 #   实测 v20 的包直接 0x80000406 打不开 session，而 v18 的包能打开（只是结果空）。
 #   所以 v21 把 cd 加回来，并把 ADSP_LIBRARY_PATH 改成不带尾冒号的形式。
+#
+# v25（实验：让 CPU 能直接在设备缓冲上执行回退算子）：
+#   pin 里 ggml_backend_hexagon_buffer_type_is_host() 硬编码 return false，
+#   于是调度器永远只会往 CPU 拷，绝不在 HTP0 上执行 CPU 算子 → 权重只能二选一：
+#   放设备内存（快、结果错）或放 CPU（慢、结果对）。
+#   这块内存本身是 ION 缓冲、进程里 mmap 过，把 is_host 改成 true 后：
+#   权重留在设备内存，被 DSP 拒掉的算子由 CPU 就地读同一块内存。
+#   风险：DSP 写完后 CPU 直接读可能缺 cache 失效（就是 whisper 那边怀疑的 DMA 可见性问题）。
+#   用法：必须配 GGML_HEXAGON_HOSTBUF=0（让权重走设备缓冲）。
 #
 # v24（streaming 提速：用满 CPU 核数）：
 #   src/runtime/ggml/runtime.h 里 `int n_threads = 4;` 是写死的（用户机器 8 核），
@@ -299,6 +308,29 @@ jobs:
           print("cpu threads patched (env > hardware_concurrency > 4)")
           PYEOF
           grep -q "NEMO_SPEECH_THREADS" src/runtime/ggml/runtime.h
+
+          # is_host：把 hexagon 设备缓冲声明成 CPU 可直接访问，
+          # 这样调度器允许 CPU 在 HTP0 上执行被 DSP 拒掉的算子。
+          echo "=== Patch hexagon device buffer is_host -> true ==="
+          python3 - <<"PYEOF"
+          import pathlib, sys
+          p = pathlib.Path("build-hexagon/_deps/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp")
+          if not p.exists():
+              sys.exit(4)
+          s = p.read_text()
+          if "is_host_force" not in s:
+              old = ("static bool ggml_backend_hexagon_buffer_type_is_host(ggml_backend_buffer_type_t buft) {\n"
+                     "    return false;")
+              new = ("static bool ggml_backend_hexagon_buffer_type_is_host(ggml_backend_buffer_type_t buft) {\n"
+                     "    // is_host_force: allow the scheduler to run CPU ops directly on device memory\n"
+                     "    return true;")
+              if s.count(old) != 1:
+                  sys.exit(3)
+              s = s.replace(old, new)
+              p.write_text(s)
+          print("device buffer is_host forced to true")
+          PYEOF
+          grep -q "is_host_force" build-hexagon/_deps/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 
           echo "=== Configure: CPU + Hexagon, diarization-only ==="
           cmake -B build-hexagon \
