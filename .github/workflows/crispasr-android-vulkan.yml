@@ -1,0 +1,159 @@
+# 为 Android ARM64 构建 CrispASR（Vulkan / Adreno GPU 后端），用来跑 MOSS-Transcribe-Diarize。
+#
+# 为什么准备这条：hexagon(NPU) 路径在 MOSS 上输出错误（"2222" 退化），
+# 而 Vulkan 是 CrispASR 里更成熟、经过检验的后端，Adreno GPU 上 0.9B 模型
+# 预计能到 2–5× 实时（CPU 只有 0.036×）。
+#
+# ggml-vulkan 的构建依赖：find_package(Vulkan COMPONENTS glslc) + SPIRV-Headers，
+# 所以要在容器里装 libvulkan-dev / glslc / spirv-headers。
+
+name: Build CrispASR Android + Vulkan
+
+on:
+  workflow_dispatch:
+    inputs:
+      dump_on_fail:
+        description: "失败时打印日志（1=开）"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: crispasr-android-vulkan-phone.tar.gz
+  RELEASE_TAG: crispasr-android-vulkan-latest
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout CrispASR (with ggml submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: CrispStrobe/CrispASR
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Record upstream commits
+        run: |
+          echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "GGML_SHA=$(git -C ggml rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Probe Vulkan toolchain in image
+        run: |
+          docker run --rm --platform linux/amd64 \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc 'set +e; . /etc/os-release 2>/dev/null; echo "os=$PRETTY_NAME"; command -v apt-get && echo has-apt; command -v glslc && echo has-glslc; ls /usr/include/vulkan/vulkan.h 2>/dev/null && echo has-vkheaders; find / -maxdepth 4 -name "SPIRV-HeadersConfig.cmake" 2>/dev/null | head -3'
+
+      - name: Build (Vulkan, Android arm64)
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -e CRISPASR_SHA="${{ env.CRISPASR_SHA }}" \
+            -e GGML_SHA="${{ env.GGML_SHA }}" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+              set -euo pipefail
+              cd /workspace
+
+              echo "=== 安装 Vulkan 构建依赖（glslc / headers / spirv）==="
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq || true
+              apt-get install -y -qq libvulkan-dev glslang-tools spirv-tools shaderc vulkan-headers 2>/dev/null \
+                || apt-get install -y -qq libvulkan-dev glslang-tools 2>/dev/null \
+                || echo "!!! apt 安装失败，继续尝试（镜像可能已自带）"
+              command -v glslc || echo "警告：找不到 glslc"
+              ls /usr/include/vulkan/vulkan.h 2>/dev/null || echo "警告：找不到 vulkan headers"
+
+              rm -rf build-android pkg
+              echo "=== configure (Vulkan) ==="
+              cmake -S . -B build-android -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=arm64-v8a \
+                -DANDROID_PLATFORM=android-28 \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+                -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+                -DGGML_VULKAN=ON \
+                -DGGML_NATIVE=OFF \
+                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2" \
+                -DGGML_OPENMP=OFF \
+                -DCRISPASR_BUILD_TESTS=OFF \
+                -DCRISPASR_BUILD_SERVER=OFF \
+                -DCRISPASR_CURL=OFF \
+              || { echo "=== configure FAILED（Vulkan 依赖缺失？）==="; exit 4; }
+
+              echo "=== build: crispasr ==="
+              cmake --build build-android --target crispasr -j"$(nproc)" || { echo "=== build FAILED ==="; exit 5; }
+
+              echo "=== collect ==="
+              mkdir -p pkg/bin pkg/lib
+              cp build-android/bin/crispasr pkg/bin/ 2>/dev/null || find build-android -name crispasr -type f -exec cp {} pkg/bin/ \;
+              find build-android -name "*.so" -type f -exec cp -n {} pkg/lib/ \; 2>/dev/null || true
+              OMPLIB=$(find "$ANDROID_NDK_ROOT" -path "*/linux/aarch64/libomp.so" -type f 2>/dev/null | head -1)
+              [ -n "$OMPLIB" ] && cp "$OMPLIB" pkg/lib/ || true
+              STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name "llvm-strip" -type f 2>/dev/null | head -1)
+              [ -n "$STRIP" ] && { "$STRIP" --strip-unneeded pkg/bin/crispasr 2>/dev/null || true; }
+              ls -lh pkg/bin pkg/lib
+
+              {
+                printf "%s\n" "#!/usr/bin/env bash"
+                printf "%s\n" "BASE=\$(cd \$(dirname \$0) && pwd)"
+                printf "%s\n" "export LD_LIBRARY_PATH=\$BASE/lib:/vendor/lib64:/vendor/lib:\${LD_LIBRARY_PATH:-}"
+                printf "%s\n" "cd \$BASE/lib || exit 2"
+                printf "%s\n" "exec \$BASE/bin/crispasr \"\$@\""
+              } > pkg/crispasr.sh
+              chmod +x pkg/crispasr.sh
+
+              {
+                printf "crispasr commit: %s\n" "$CRISPASR_SHA"
+                printf "ggml commit:     %s\n" "$GGML_SHA"
+                printf "backend:         Vulkan\n"
+                printf "run:             ./crispasr.sh --backend moss-diarize -m moss.gguf -f in.wav\n"
+              } > pkg/BUILD_INFO.txt
+            '
+
+      - name: Dump build diagnostics on failure
+        if: failure() && inputs.dump_on_fail == '1'
+        run: |
+          tail -80 build-android/CMakeFiles/CMakeError.log 2>/dev/null || true
+          find build-android -maxdepth 2 -name "*.log" -exec sh -c 'echo "--- $1 ---"; tail -30 "$1"' _ {} \; 2>/dev/null | head -120 || true
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          tar -czf "$PACKAGE_FILE" -C pkg .
+          ls -lh "$PACKAGE_FILE"
+          sha256sum "$PACKAGE_FILE" | tee "$PACKAGE_FILE.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-android-vulkan
+          path: |
+            ${{ env.PACKAGE_FILE }}
+            ${{ env.PACKAGE_FILE }}.sha256
+          if-no-files-found: error
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          printf '%s\n' \
+            "CrispASR for Android arm64 (Vulkan / Adreno GPU backend)." \
+            "" \
+            "crispasr @ $CRISPASR_SHA, ggml @ $GGML_SHA" \
+            "run: sh crispasr.sh --backend moss-diarize -m moss.gguf -f in.wav" \
+            "run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$notes"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "CrispASR Android + Vulkan (latest)" --notes-file "$notes" --prerelease
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "CrispASR Android + Vulkan (latest)" --notes-file "$notes" --prerelease
+          fi
+          gh release upload "$RELEASE_TAG" "$PACKAGE_FILE" "$PACKAGE_FILE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
