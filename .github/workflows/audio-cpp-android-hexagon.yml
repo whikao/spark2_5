@@ -47,6 +47,13 @@ jobs:
           echo "AUDIOCPP_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           git log -1 --format='audio.cpp %h %s'
 
+      - name: Dump Hexagon SDK cmake (diagnostics)
+        run: |
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc 'echo "=== hexagon_fun.cmake 85-115 ==="; sed -n "85,115p" /opt/hexagon/6.7.0.0/build/cmake/hexagon_fun.cmake; echo "=== 该文件里的 string(FIND 用到哪些变量 ==="; grep -n "string(FIND\|STRING(FIND" /opt/hexagon/6.7.0.0/build/cmake/hexagon_fun.cmake | head -12'
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
@@ -104,21 +111,21 @@ jobs:
               ls -l pkg/bin pkg/lib | head -40
               echo "skel 数量: $(ls pkg/lib/libggml-htp-v*.so 2>/dev/null | wc -l)"
 
-              # 运行包装：设好库路径，并且在 lib/ 里执行（这个 pin 的 skel URI 是裸文件名）
+              # 运行包装（注意：外层是 bash -lc 的单引号，这里不能用单引号）
               {
-                printf '%s\n' '#!/usr/bin/env bash'
-                printf '%s\n' 'BASE="$(cd "$(dirname "$0")" && pwd)"'
-                printf '%s\n' 'export LD_LIBRARY_PATH="$BASE/lib:/vendor/lib64:/vendor/lib:${LD_LIBRARY_PATH:-}"'
-                printf '%s\n' 'export ADSP_LIBRARY_PATH="$BASE/lib:${ADSP_LIBRARY_PATH:-}"'
-                printf '%s\n' 'cd "$BASE/lib" || exit 2'
-                printf '%s\n' 'exec "$BASE/bin/audiocpp_cli" "$@"'
+                printf "%s\n" "#!/usr/bin/env bash"
+                printf "%s\n" "BASE=\$(cd \$(dirname \$0) && pwd)"
+                printf "%s\n" "export LD_LIBRARY_PATH=\$BASE/lib:/vendor/lib64:/vendor/lib:\${LD_LIBRARY_PATH:-}"
+                printf "%s\n" "export ADSP_LIBRARY_PATH=\$BASE/lib:\${ADSP_LIBRARY_PATH:-}"
+                printf "%s\n" "cd \$BASE/lib || exit 2"
+                printf "%s\n" "exec \$BASE/bin/audiocpp_cli \"\$@\""
               } > pkg/audiocpp.sh
               chmod +x pkg/audiocpp.sh
 
               {
-                printf 'audio.cpp commit: %s\n' "$AUDIOCPP_SHA"
-                printf 'GGML_HEXAGON:     %s\n' "$HEXFLAG"
-                printf 'run:              ./audiocpp.sh --help\n'
+                printf "audio.cpp commit: %s\n" "$AUDIOCPP_SHA"
+                printf "GGML_HEXAGON:     %s\n" "$HEXFLAG"
+                printf "run:              ./audiocpp.sh --help\n"
               } > pkg/BUILD_INFO.txt
             '
 
