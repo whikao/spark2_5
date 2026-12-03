@@ -90,6 +90,7 @@ jobs:
                 -DGGML_NATIVE=OFF \
                 -DENGINE_ENABLE_NATIVE_CPU=OFF \
                 -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2" \
+                -DGGML_OPENMP=OFF \
                 -DGGML_CPU_ALL_VARIANTS=OFF \
                 -DGGML_HEXAGON=$HEXFLAG \
                 -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
@@ -114,6 +115,7 @@ jobs:
               cp build-android/bin/audiocpp_cli pkg/bin/ 2>/dev/null || find build-android -name audiocpp_cli -type f -exec cp {} pkg/bin/ \;
               find build-android -name "libggml-htp-v*.so" -type f -exec cp {} pkg/lib/ \; 2>/dev/null || true
               find build-android -name "libc++_shared.so" -type f -exec cp {} pkg/lib/ \; 2>/dev/null || true
+              find "$ANDROID_NDK_ROOT" -path "*/aarch64/libomp.so" -type f -exec cp {} pkg/lib/ \; 2>/dev/null || true
 
               echo "=== 瘦身 ==="
               STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name "llvm-strip" -type f 2>/dev/null | head -1)
