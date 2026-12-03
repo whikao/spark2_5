@@ -95,9 +95,9 @@ jobs:
               echo "=== collect ==="
               mkdir -p pkg/bin pkg/lib
               cp build-android/bin/crispasr pkg/bin/ 2>/dev/null || find build-android -name crispasr -type f -exec cp {} pkg/bin/ \;
-              find build-android -name "libggml-htp-v*.so" -type f -exec cp {} pkg/lib/ \; 2>/dev/null || true
-              find build-android -name "libc++_shared.so" -type f -exec cp {} pkg/lib/ \; 2>/dev/null || true
-              find build-android -name "libcrispasr*.so" -type f -exec cp {} pkg/lib/ \; 2>/dev/null || true
+              # 带上构建目录里所有共享库（libggml.so / libggml-base.so / libggml-cpu.so /
+              # libcrispasr.so / libggml-htp-v*.so / libc++_shared.so 都在这里）
+              find build-android -name "*.so" -type f -exec cp -n {} pkg/lib/ \; 2>/dev/null || true
 
               STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name "llvm-strip" -type f 2>/dev/null | head -1)
               [ -z "$STRIP" ] && STRIP=$(command -v strip || true)
