@@ -88,7 +88,7 @@ jobs:
                 -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
                 -DGGML_NATIVE=OFF \
                 -DENGINE_ENABLE_NATIVE_CPU=OFF \
-                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm" \
+                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2" \
                 -DGGML_CPU_ALL_VARIANTS=OFF \
                 -DGGML_HEXAGON=$HEXFLAG \
                 -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
