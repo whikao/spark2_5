@@ -98,6 +98,10 @@ jobs:
               # 带上构建目录里所有共享库（libggml.so / libggml-base.so / libggml-cpu.so /
               # libcrispasr.so / libggml-htp-v*.so / libc++_shared.so 都在这里）
               find build-android -name "*.so" -type f -exec cp -n {} pkg/lib/ \; 2>/dev/null || true
+              # crispasr 主程序自身用了 OpenMP（不受 GGML_OPENMP 控制），需要 NDK 的 libomp.so
+              OMPLIB=$(find "$ANDROID_NDK_ROOT" -path "*/linux/aarch64/libomp.so" -type f 2>/dev/null | head -1)
+              echo "libomp: ${OMPLIB:-（未找到）}"
+              [ -n "$OMPLIB" ] && cp "$OMPLIB" pkg/lib/ || true
 
               STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name "llvm-strip" -type f 2>/dev/null | head -1)
               [ -z "$STRIP" ] && STRIP=$(command -v strip || true)
