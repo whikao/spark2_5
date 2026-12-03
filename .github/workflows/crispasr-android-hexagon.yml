@@ -78,7 +78,7 @@ jobs:
                 -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
                 -DPREBUILT_LIB_DIR="toolv21_v81" \
                 -DGGML_NATIVE=OFF \
-                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2" \
+                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2+sme2" \
                 -DGGML_OPENMP=OFF \
                 -DCRISPASR_BUILD_TESTS=OFF \
                 -DCRISPASR_BUILD_SERVER=OFF \
