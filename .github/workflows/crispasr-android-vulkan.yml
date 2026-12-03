@@ -92,6 +92,8 @@ jobs:
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
                 -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+                -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+                -DSPIRV-Headers_DIR=/usr/local/share/cmake/SPIRV-Headers \
                 -DGGML_VULKAN=ON \
                 -DGGML_NATIVE=OFF \
                 -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2+sme2" \
