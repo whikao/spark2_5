@@ -7,7 +7,7 @@
 # 构建变体：GGML_HEXAGON_USE_MEMPOOL=ON -> mempool/FastRPC 实现（JZ）
 # 产物：bin/{llama-bench,llama-server,llama-cli,llama-completion} + lib/*.so（含 v73/v75/v79/v81 skel）
 
-name: Build llama.cpp JZ (mempool) Android + Hexagon v5
+name: Build llama.cpp JZ (mempool) Android + Hexagon v6
 
 on:
   workflow_dispatch:
@@ -32,6 +32,10 @@ on:
         description: "是否给 kantv 分支打 mempool 补丁（op15/gat45 分支请填 false）"
         required: false
         default: "true"
+      skel_dir:
+        description: "把 skel URI 的 file:/// 前缀改成本机绝对目录（op15 用，如 /data/data/com.termux/files/home/llama-opt/lib）"
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -56,6 +60,7 @@ jobs:
             -e BUILD_PRESET="${{ inputs.build_preset }}" \
             -e MEMPOOL_MB="${{ inputs.mempool_mb }}" \
             -e PATCH_MEMPOOL="${{ inputs.patch_mempool }}" \
+            -e SKEL_DIR="${{ inputs.skel_dir }}" \
             -v "$GITHUB_WORKSPACE/src:/workspace" \
             ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
             bash -lc '
@@ -79,6 +84,13 @@ jobs:
             grep -q "{ ${MEMPOOL_MB}, 3968" "$F" || { echo "patch failed"; exit 1; }
             else
               echo "=== 跳过 mempool 补丁（PATCH_MEMPOOL=false）==="
+            fi
+
+            if [ -n "${SKEL_DIR}" ]; then
+              F2=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+              sed -i "s|file:///libggml-htp-v|file://${SKEL_DIR}/libggml-htp-v|" "$F2"
+              echo "=== skel URI 补丁 ==="
+              grep -n "file://" "$F2" | head -3
             fi
 
             if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
