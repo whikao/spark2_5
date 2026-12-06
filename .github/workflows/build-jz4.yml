@@ -71,6 +71,7 @@ jobs:
             -v "$PWD":/workspace -w /workspace \
             ghcr.io/snapdragon-toolchain/arm64-android:v0.7 \
             bash -euxo pipefail -c '
+              apt-get update -qq && apt-get install -y -qq make g++ > /dev/null
               git config --global --add safe.directory /workspace
               cp docs/backend/snapdragon/CMakeUserPresets.json .
               cmake --preset arm64-android-snapdragon-release -G Ninja -B build-jz \
