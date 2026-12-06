@@ -1,17 +1,13 @@
-# llama.cpp — JZ / FastRPC-mempool hexagon 版（self-build-jz）
+# llama.cpp — JZ / FastRPC-mempool hexagon 版 v3
 #
-# 目的：构建 kantv-linux/ggml-hexagon 的 mempool(FastRPC) 变体，
-#       与主线 dspqueue 变体做 PP/TG 对比（文档：docs/backend/jz-ggml-hexagon/）。
+# v3 相对 v2：
+#   + 新增输入 mempool_mb：构建前 patch 源码里的 mempool 探测表首项
+#     （v81 上 4032 MiB 会被 DSP 的 HAP_mmap2 拒绝，报 0x80000401=AEE_EFAILED）
 #
-# 关键点：
-#   - GGML_HEXAGON_USE_MEMPOOL=ON  -> 选 mempool/FastRPC 实现（JZ）
-#   - 构建会同时产出 4 个 DSP skel（v73/v75/v79/v81），运行时按 htp arch 自选
-#   - mempool 变体的 AP 侧库名是 libggml-hexagon.so（mempool 实现），
-#     旧文档里写的 libggml-hexagon-jz.so 是早期命名，产物以 bin/ 实际文件为准
-#
-# ⚠ 本 workflow 只做交叉编译 + 打包，不访问设备；跑测在手机上完成。
+# 构建变体：GGML_HEXAGON_USE_MEMPOOL=ON -> mempool/FastRPC 实现（JZ）
+# 产物：bin/{llama-bench,llama-server,llama-cli,llama-completion} + lib/*.so（含 v73/v75/v79/v81 skel）
 
-name: Build llama.cpp JZ (mempool) Android + Hexagon v2
+name: Build llama.cpp JZ (mempool) Android + Hexagon v3
 
 on:
   workflow_dispatch:
@@ -21,13 +17,17 @@ on:
         required: false
         default: "kantv-linux/ggml-hexagon"
       git_ref:
-        description: "分支/标签（默认 self-build-jz）"
+        description: "分支/标签"
         required: false
         default: "self-build-jz"
       build_preset:
         description: "CMake preset"
         required: false
         default: "arm64-android-snapdragon-release"
+      mempool_mb:
+        description: "mempool 首选大小 MiB（4032 在 v81 会 HAP_mmap2 失败，建议 3968/3840/3072）"
+        required: false
+        default: "3968"
 
 jobs:
   build:
@@ -49,8 +49,8 @@ jobs:
           docker run --rm \
             --platform linux/amd64 \
             -u "$(id -u):$(id -g)" \
-            -e GIT_REF="${{ inputs.git_ref }}" \
             -e BUILD_PRESET="${{ inputs.build_preset }}" \
+            -e MEMPOOL_MB="${{ inputs.mempool_mb }}" \
             -v "$GITHUB_WORKSPACE/src:/workspace" \
             ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
             bash -lc '
@@ -61,10 +61,22 @@ jobs:
             echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
             echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
             echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+            echo "MEMPOOL_MB=$MEMPOOL_MB"
             test -n "$ANDROID_NDK_ROOT"
             test -n "$HEXAGON_SDK_ROOT"
 
-            # preset 文件仓库里没带，需从 docs 拷到根目录
+            # patch mempool 探测表首项（v81 上 4032 会被 DSP HAP_mmap2 拒绝）
+            python3 - "$MEMPOOL_MB" <<"PYEOF"
+            import sys
+            p = "ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp"
+            s = open(p).read()
+            old = "size_t targets_79plus[] = { 4032, 3968, 3840, 3072, 2048 };"
+            new = "size_t targets_79plus[] = { %s, 3968, 3840, 3072, 2048 };" % sys.argv[1]
+            assert old in s, "targets array not found"
+            open(p, "w").write(s.replace(old, new, 1))
+            print("patched mempool first target =", sys.argv[1], "MiB")
+            PYEOF
+
             if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
               cp -fv docs/backend/snapdragon/CMakeUserPresets.json .
             fi
@@ -90,19 +102,18 @@ jobs:
 
             cmake --build "$B" --parallel 4
 
-            echo "=== 构建变体: mempool/FastRPC (GGML_HEXAGON_USE_MEMPOOL=ON) ==="
-            echo "=== 产物清单 ==="
+            echo "=== 构建变体: mempool/FastRPC (GGML_HEXAGON_USE_MEMPOOL=ON), first target ${MEMPOOL_MB} MiB ==="
             ls -lh "$B/bin"
 
             mkdir -p /workspace/out/pkg/lib /workspace/out/pkg/bin
-            cp -v "$B/bin"/libggml*.so           /workspace/out/pkg/lib/ 2>/dev/null || true
-            cp -v "$B/bin"/libllama*.so          /workspace/out/pkg/lib/ 2>/dev/null || true
-            cp -v "$B/bin"/libmtmd*.so           /workspace/out/pkg/lib/ 2>/dev/null || true
-            cp -v "$B/bin"/libggml-htp-*.so      /workspace/out/pkg/lib/ 2>/dev/null || true
-            cp -v "$B/bin"/llama-bench           /workspace/out/pkg/bin/ 2>/dev/null || true
-            cp -v "$B/bin"/llama-server          /workspace/out/pkg/bin/ 2>/dev/null || true
-            cp -v "$B/bin"/llama-cli             /workspace/out/pkg/bin/ 2>/dev/null || true
-            cp -v "$B/bin"/llama-completion      /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/libggml*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libllama*.so      /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libmtmd*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libggml-htp-*.so  /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-bench       /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-server      /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-cli         /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-completion  /workspace/out/pkg/bin/ 2>/dev/null || true
 
             echo "=== 打包内容 ==="
             find /workspace/out/pkg -type f | sort
@@ -111,6 +122,6 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: llama-jz-mempool-hexagon
+          name: llama-jz-mempool-hexagon-mb${{ inputs.mempool_mb }}
           path: src/out/pkg
           if-no-files-found: error
