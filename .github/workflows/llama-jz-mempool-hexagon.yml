@@ -7,7 +7,7 @@
 # 构建变体：GGML_HEXAGON_USE_MEMPOOL=ON -> mempool/FastRPC 实现（JZ）
 # 产物：bin/{llama-bench,llama-server,llama-cli,llama-completion} + lib/*.so（含 v73/v75/v79/v81 skel）
 
-name: Build llama.cpp JZ (mempool) Android + Hexagon v6
+name: Build llama.cpp JZ (mempool) Android + Hexagon v7
 
 on:
   workflow_dispatch:
@@ -87,6 +87,9 @@ jobs:
             fi
 
             if [ -n "${SKEL_DIR}" ]; then
+              # 关键：补上 DSP 库搜索路径 ioctl（op15 分支缺失）
+              curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15.py -o /tmp/patch_op15.py
+              python3 /tmp/patch_op15.py "$SKEL_DIR"
               F2=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
               sed -i "s|file:///libggml-htp-v|file://${SKEL_DIR}/libggml-htp-v|" "$F2"
               echo "=== skel URI 补丁 ==="
