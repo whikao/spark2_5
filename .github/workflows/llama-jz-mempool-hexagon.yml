@@ -7,7 +7,7 @@
 # 构建变体：GGML_HEXAGON_USE_MEMPOOL=ON -> mempool/FastRPC 实现（JZ）
 # 产物：bin/{llama-bench,llama-server,llama-cli,llama-completion} + lib/*.so（含 v73/v75/v79/v81 skel）
 
-name: Build llama.cpp JZ (mempool) Android + Hexagon v3
+name: Build llama.cpp JZ (mempool) Android + Hexagon v4
 
 on:
   workflow_dispatch:
@@ -65,17 +65,12 @@ jobs:
             test -n "$ANDROID_NDK_ROOT"
             test -n "$HEXAGON_SDK_ROOT"
 
-            # patch mempool 探测表首项（v81 上 4032 会被 DSP HAP_mmap2 拒绝）
-            python3 - "$MEMPOOL_MB" <<"PYEOF"
-            import sys
-            p = "ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp"
-            s = open(p).read()
-            old = "size_t targets_79plus[] = { 4032, 3968, 3840, 3072, 2048 };"
-            new = "size_t targets_79plus[] = { %s, 3968, 3840, 3072, 2048 };" % sys.argv[1]
-            assert old in s, "targets array not found"
-            open(p, "w").write(s.replace(old, new, 1))
-            print("patched mempool first target =", sys.argv[1], "MiB")
-            PYEOF
+            # patch mempool 探测表首项（用 sed，避免 heredoc 缩进问题）
+            F=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+            sed -i "s/size_t targets_79plus\[\] = { 4032, 3968, 3840, 3072, 2048 };/size_t targets_79plus[] = { ${MEMPOOL_MB}, 3968, 3840, 3072, 2048 };/" "$F"
+            echo "=== 补丁结果 ==="
+            grep -n "targets_79plus" "$F" | head -2
+            grep -q "{ ${MEMPOOL_MB}, 3968" "$F" || { echo "patch failed"; exit 1; }
 
             if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
               cp -fv docs/backend/snapdragon/CMakeUserPresets.json .
