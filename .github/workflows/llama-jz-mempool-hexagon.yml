@@ -11,7 +11,7 @@
 #
 # ⚠ 本 workflow 只做交叉编译 + 打包，不访问设备；跑测在手机上完成。
 
-name: Build llama.cpp JZ (mempool) Android + Hexagon
+name: Build llama.cpp JZ (mempool) Android + Hexagon v2
 
 on:
   workflow_dispatch:
@@ -90,8 +90,9 @@ jobs:
 
             cmake --build "$B" --parallel 4
 
+            echo "=== 构建变体: mempool/FastRPC (GGML_HEXAGON_USE_MEMPOOL=ON) ==="
             echo "=== 产物清单 ==="
-            ls -lh "$B/bin" | head -40
+            ls -lh "$B/bin"
 
             mkdir -p /workspace/out/pkg/lib /workspace/out/pkg/bin
             cp -v "$B/bin"/libggml*.so           /workspace/out/pkg/lib/ 2>/dev/null || true
