@@ -7,7 +7,7 @@
 # 构建变体：GGML_HEXAGON_USE_MEMPOOL=ON -> mempool/FastRPC 实现（JZ）
 # 产物：bin/{llama-bench,llama-server,llama-cli,llama-completion} + lib/*.so（含 v73/v75/v79/v81 skel）
 
-name: Build llama.cpp JZ (mempool) Android + Hexagon v4
+name: Build llama.cpp JZ (mempool) Android + Hexagon v5
 
 on:
   workflow_dispatch:
@@ -25,9 +25,13 @@ on:
         required: false
         default: "arm64-android-snapdragon-release"
       mempool_mb:
-        description: "mempool 首选大小 MiB（4032 在 v81 会 HAP_mmap2 失败，建议 3968/3840/3072）"
+        description: "mempool 首选大小 MiB（kantv 分支用；op15 分支用运行时 env）"
         required: false
         default: "3968"
+      patch_mempool:
+        description: "是否给 kantv 分支打 mempool 补丁（op15/gat45 分支请填 false）"
+        required: false
+        default: "true"
 
 jobs:
   build:
@@ -51,6 +55,7 @@ jobs:
             -u "$(id -u):$(id -g)" \
             -e BUILD_PRESET="${{ inputs.build_preset }}" \
             -e MEMPOOL_MB="${{ inputs.mempool_mb }}" \
+            -e PATCH_MEMPOOL="${{ inputs.patch_mempool }}" \
             -v "$GITHUB_WORKSPACE/src:/workspace" \
             ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
             bash -lc '
@@ -65,12 +70,16 @@ jobs:
             test -n "$ANDROID_NDK_ROOT"
             test -n "$HEXAGON_SDK_ROOT"
 
+            if [ "${PATCH_MEMPOOL}" = "true" ]; then
             # patch mempool 探测表首项（用 sed，避免 heredoc 缩进问题）
             F=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
             sed -i "s/size_t targets_79plus\[\] = { 4032, 3968, 3840, 3072, 2048 };/size_t targets_79plus[] = { ${MEMPOOL_MB}, 3968, 3840, 3072, 2048 };/" "$F"
             echo "=== 补丁结果 ==="
             grep -n "targets_79plus" "$F" | head -2
             grep -q "{ ${MEMPOOL_MB}, 3968" "$F" || { echo "patch failed"; exit 1; }
+            else
+              echo "=== 跳过 mempool 补丁（PATCH_MEMPOOL=false）==="
+            fi
 
             if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
               cp -fv docs/backend/snapdragon/CMakeUserPresets.json .
