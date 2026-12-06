@@ -73,7 +73,7 @@ jobs:
             bash -euxo pipefail -c '
               git config --global --add safe.directory /workspace
               cp docs/backend/snapdragon/CMakeUserPresets.json .
-              cmake --preset arm64-android-snapdragon-release -B build-jz \
+              cmake --preset arm64-android-snapdragon-release -G Ninja -B build-jz \
                 -DGGML_OPENCL=OFF -DGGML_VULKAN=OFF \
                 -DGGML_HEXAGON_JZ=ON -DHTP_ARCH_VERSION=v81 \
                 -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_SERVER=ON
