@@ -86,8 +86,8 @@ jobs:
 
             F=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
 
-            # op15 无需 mempool 探测表补丁（无 targets_79plus 表）
-            # op15 的 cfg 走 runtime_libpath，设 GGML_HEXAGON_LIBPATH 即可
+            # op15 无 targets_79plus 表，无需 mempool 探测补丁
+            # op15 的 cfg 走 runtime_libpath（设 GGML_HEXAGON_LIBPATH 即可）
 
             # --- 核心修复：octx 移出 listener 线程栈 ---
             curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_stack_fix_op15.py -o /tmp/ps.py
