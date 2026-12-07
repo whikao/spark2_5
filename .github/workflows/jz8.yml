@@ -97,7 +97,7 @@ jobs:
             fi
 
             # [ci#1] 跳过 0xFFFB warmup 调用
-            sed -i 's|int warmup_err = ggml_htp_execute_batch(ctx->ggmlop_handle, 0, 0xFFFB);|int warmup_err = 0; // [ci] warmup skipped|' ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+            sed -i "s|int warmup_err = ggml_htp_execute_batch(ctx->ggmlop_handle, 0, 0xFFFB);|int warmup_err = 0; // [ci] warmup skipped|" ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
             grep -n "warmup skipped" ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp | head -2
 
             if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
@@ -138,7 +138,7 @@ jobs:
             cp -v "$B/bin"/llama-cli         /workspace/out/pkg/bin/ 2>/dev/null || true
             cp -v "$B/bin"/llama-completion  /workspace/out/pkg/bin/ 2>/dev/null || true
 
-            sed -i 's/^dsp_cache_mode = 5/dsp_cache_mode = 0/' "$B/bin/ggml-hexagon.cfg" 2>/dev/null || true
+            sed -i "s/^dsp_cache_mode = 5/dsp_cache_mode = 0/" "$B/bin/ggml-hexagon.cfg" 2>/dev/null || true
             cp -v "$B/bin/ggml-hexagon.cfg" /workspace/out/pkg/lib/ 2>/dev/null || true
 
             echo "=== 打包内容 ==="
