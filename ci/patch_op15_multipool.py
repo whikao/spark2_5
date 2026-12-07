@@ -389,6 +389,28 @@ F6_NEW = """    if (is_repack) {
             hctx->cum_repack_bytes += (int64_t)size;
         }"""
 
+# [F6B] get_tensor needs its own in_pool declaration.
+# F7/F7B below replace `if (dp >= base && dp < end)` with `if (in_pool)` via
+# replace_all, which hits BOTH set_tensor (17 sites) and get_tensor (8 sites).
+# F6 only declares in_pool inside set_tensor, so the get_tensor sites failed to
+# compile with "'in_pool' was not declared in this scope" (CI run 47935903417).
+F6B_OLD = """        ggml_backend_hexagon_context * hctx = (ggml_backend_hexagon_context *)buffer->buft->context;
+        const char * dp                     = (const char *)tensor->data;
+        const char * base                   = (const char *)hctx->rpc_mempool;
+        const char * end                    = base + (ptrdiff_t)hctx->rpc_mempool_len;
+        GGML_ASSERT(offset == 0);
+        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+        if (size == ggml_nbytes(tensor)) {"""
+F6B_NEW = """        ggml_backend_hexagon_context * hctx = (ggml_backend_hexagon_context *)buffer->buft->context;
+        const char * dp                     = (const char *)tensor->data;
+        // [op15-ci] multipool: a weight is tiled when it lives in ANY pool.
+        const bool in_pool                  = ggmlhexagon_pool_of_ptr(hctx, dp, nullptr) >= 0;
+        const char * base                   = (const char *)hctx->rpc_mempool;
+        const char * end                    = base + (ptrdiff_t)hctx->rpc_mempool_len;
+        GGML_ASSERT(offset == 0);
+        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+        if (size == ggml_nbytes(tensor)) {"""
+
 # [F7] set_tensor repack branches use in_pool. 17 identical range tests
 # (8 at indent 16, 9 at indent 20) -> applied with replace_all in main().
 F7_OLD = """                if (dp >= base && dp < end) {"""
@@ -661,6 +683,7 @@ PATCHES = [
     ("fastrpc.cpp", F, F4_OLD, F4_NEW, "buffer ctx pool_id"),
     ("fastrpc.cpp", F, F5_OLD, F5_NEW, "free_buffer logical offset"),
     ("fastrpc.cpp", F, F6_OLD, F6_NEW, "set_tensor in_pool"),
+    ("fastrpc.cpp", F, F6B_OLD, F6B_NEW, "get_tensor in_pool"),
     ("fastrpc.cpp", F, F14_OLD, F14_NEW, "appcfg pools field"),
     ("fastrpc.cpp", F, F15_OLD, F15_NEW, "appcfg pools default"),
     ("fastrpc.cpp", F, F16_OLD, F16_NEW, "env GGML_HEXAGON_MEMPOOL_POOLS"),
