@@ -1,0 +1,201 @@
+# llama.cpp — JZ23 / op15 (gat45/ggml-hexagon-op15) mempool hexagon
+#
+# 相对 jz21 的唯一新增：MMID repack guard
+# ----------------------------------------
+# 现象（实测 2026-12-08，SM8850 / HTP v81）：
+#   模型 LFM2.5-8B-A1B-Hermes（5.87 GB，Q5_K，MoE）
+#   - 不设 GGML_HEXAGON_VALIDATE_MMID -> MMID 无 validator -> MoE 全 CPU，0.6 t/s，不崩
+#   - 设   GGML_HEXAGON_VALIDATE_MMID=1 -> "Error: Compute error."，Prompt/Gen 0.0 t/s
+#
+# 根因：hexagon_validate_mul_mat_id() 缺少 "src0 必须已 repack" 检查。
+#   5.87 GB 超出 SM8850 单次映射上限（实测 ~3960 MiB），alloc_buffer 走
+#   "ion pool exhausted" 分支回退到 CPU buffer；set_tensor 只 repack 池内 tensor，
+#   所以这些专家权重保持 RAW ggml 布局，却被当作 tiled HMX 布局送进 kernel。
+#   普通 MUL_MAT 的 validator 早有此检查（:3931），MMID 漏了。
+#
+# 本 workflow 应用 ci/patch_op15_mmid_repack_guard.py
+# ----------------------------------------
+#   [1] fastrpc.cpp 4 处：新增计数器 n_mmid_reject_notrep、perf dump 格式串与参数、
+#       validator 内 repack 检查（复用现有 reject() 通道）。
+#   效果：超池专家权重被拒 -> scheduler 保留在 CPU -> 不再 Compute error。
+#   附带收益：被拒的 op 不会进 Phase-5 mirror，避免每 token 拷贝 GB 级权重。
+#
+# 相对 jz21 的其余部分完全一致（cfgdir + g_dsp_ctx 清理）。
+#
+# 使用
+# ----------------------------------------
+#   export GGML_HEXAGON_CFG_DIR=/data/data/com.termux/files/home/llamajz23/lib
+#   export GGML_HEXAGON_VALIDATE_MMID=1      # 必须，否则 MoE 加成不生效
+#
+#   MoE 模型能塞进 mempool 时走 HTP 加速；塞不下时优雅降级到 CPU（不崩）。
+#   5.87 GB MoE 建议直接用主线 dspqueue（实测 pp512 916 t/s / tg128 20.5 t/s）。
+
+name: Build jz23 op15-mmid-repack-guard
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_ref:
+        description: "源码仓库（owner/name）"
+        required: false
+        default: "gat45/ggml-hexagon-op15"
+      git_ref:
+        description: "分支/标签"
+        required: false
+        default: "main"
+      build_preset:
+        description: "CMake preset"
+        required: false
+        default: "arm64-android-snapdragon-release"
+      htp_debug:
+        description: "是否开启 HTP_DEBUG"
+        required: false
+        default: "false"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo_ref }}
+          ref: ${{ inputs.git_ref }}
+          submodules: recursive
+          fetch-depth: 1
+          path: src
+
+      - name: Build inside Snapdragon toolchain container
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -e BUILD_PRESET="${{ inputs.build_preset }}" \
+            -e HTP_DEBUG="${{ inputs.htp_debug }}" \
+            -v "$GITHUB_WORKSPACE/src:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+            set -euo pipefail
+            cd /workspace
+
+            echo "=== 工具链 ==="
+            echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+            echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+            test -n "$ANDROID_NDK_ROOT"
+            test -n "$HEXAGON_SDK_ROOT"
+
+            F=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+            E=ggml/src/ggml-hexagon/htp/entry.c
+
+            echo "=== op15 基线核实（jz20 注释的两条断言）==="
+            echo "--- targets_79plus（jz20 称不存在）---"
+            grep -n "targets_79plus\[\]" "$F" || echo "WARN: 表不存在"
+            echo "--- GGML_HEXAGON_LIBPATH（jz20 称可设）---"
+            grep -rn "GGML_HEXAGON_LIBPATH" ggml/src/ggml-hexagon/ || echo "确认: 该变量在 op15 不存在"
+            echo "--- runtime_libpath 硬编码点 ---"
+            grep -n "data/local/tmp" "$F" || true
+
+            # --- 核心修复：Termux 可写目录 + g_dsp_ctx 泄漏 ---
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_cfgdir.py -o /tmp/pc.py
+            python3 /tmp/pc.py
+
+            # --- 核心修复 2: MMID repack guard（超池 MoE 权重不再 Compute error） ---
+            # 注意：本 run 块外层被包进 bash -lc 单引号内，内层不可再出现单引号，
+            # 否则会截断外层引号导致 "syntax error near unexpected token ("。
+            # 全部使用双引号。
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_mmid_repack_guard.py -o /tmp/pm.py
+            python3 /tmp/pm.py
+
+            echo "=== 校验 4: MMID repack guard 已插入 ==="
+            if ! grep -n "mmid repack guard" "$F"; then
+              echo "FAIL: validator 未插入 repack 检查"; exit 1
+            fi
+            if ! grep -n "reject(\"not_repacked\", &ctx->n_mmid_reject_notrep)" "$F"; then
+              echo "FAIL: reject 调用缺失"; exit 1
+            fi
+            echo "=== 校验 5: 新计数器已声明并接入 perf dump ==="
+            if ! grep -n "uint64_t n_mmid_reject_notrep" "$F"; then
+              echo "FAIL: 计数器字段未声明"; exit 1
+            fi
+            if ! grep -n "notrep_rej=%llu" "$F"; then
+              echo "FAIL: perf dump 未打印新计数器"; exit 1
+            fi
+            echo "=== 校验 5b: 普通 MUL_MAT 的 repack 检查仍在（一致性基线）==="
+            if ! grep -n "ggml_backend_buffer_is_hexagon_repack(src0->buffer)" "$F"; then
+              echo "FAIL: MUL_MAT 基线检查丢失"; exit 1
+            fi
+
+            echo "=== 校验 1: GGML_HEXAGON_CFG_DIR 已接入 ==="
+            grep -n "GGML_HEXAGON_CFG_DIR" "$F"
+            grep -n "hexagon_resolve_runtime_libpath" "$F"
+            echo "=== 校验 2: 硬编码 /data/local/tmp 已全部改为可配置 ==="
+            if grep -n "user_cfg = \"/data/local/tmp/\"" "$F"; then
+              echo "FAIL: :932 user_cfg 仍硬编码"; exit 1
+            fi
+            echo "=== 校验 3: open 失败路径已清空 g_dsp_ctx ==="
+            n_clean=$(grep -c "op15-ci\] clear global" "$E")
+            echo "清理点数量: $n_clean"
+            [ "$n_clean" -ge 3 ] || { echo "FAIL: 清理点不足"; exit 1; }
+            echo "=== 校验 6: double-open 守卫完好 ==="
+            grep -n "AEE_EITEMBUSY" "$E"
+            echo "=== 校验 7: MUL_MAT_ID 专用 validator 存在 ==="
+            grep -n "hexagon_validate_mul_mat_id" "$F" || echo "WARN: 未找到专用 validator"
+
+            # --- patch: 打开内存分配类日志 ---
+            sed -i -E "/GGMLHEXAGON_LOG_ALWAYS.*(ALLOC|mempool|mirror|registered|region|layout)/ s/GGMLHEXAGON_LOG_ALWAYS/GGMLHEXAGON_LOG_VERBOSE/" "$F"
+
+            if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
+              cp -fv docs/backend/snapdragon/CMakeUserPresets.json .
+            fi
+
+            B=build-mempool
+            rm -rf "$B"
+
+            DBG=OFF
+            if [ "$HTP_DEBUG" = "true" ]; then DBG=ON; fi
+
+            cmake -H. -B"$B" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DGGML_OPENMP=OFF -DGGML_OPENCL=OFF -DGGML_CCACHE=ON \
+              -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=latest \
+              -DGGML_HEXAGON=ON -DGGML_USE_HEXAGON=ON \
+              -DGGML_HEXAGON_USE_MEMPOOL=ON \
+              -DGGML_HEXAGON_HTP_DEBUG="$DBG" \
+              -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+              -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+              -DLLAMA_CURL=OFF -DGGML_LLAMAFILE=ON \
+              -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=OFF \
+              -DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF \
+              -DLLAMA_OPENSSL=OFF -DLLAMA_SUBPROCESS=ON \
+              --preset "$BUILD_PRESET"
+
+            cmake --build "$B" --parallel 4
+
+            echo "=== 构建完成: op15 mempool/FastRPC (jz23 mmid-repack-guard), HTP_DEBUG=$DBG ==="
+            ls -lh "$B/bin"
+
+            mkdir -p /workspace/out/pkg/lib /workspace/out/pkg/bin
+            cp -v "$B/bin"/libggml*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libllama*.so      /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libmtmd*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libggml-htp-*.so  /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-bench       /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-server      /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-cli         /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-completion  /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin/ggml-hexagon.cfg"  /workspace/out/pkg/lib/ 2>/dev/null || true
+
+            echo "=== 打包内容 ==="
+            find /workspace/out/pkg -type f | sort
+            '
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-jz23-op15${{ inputs.htp_debug == 'true' && '-htpdebug' || '' }}
+          path: src/out/pkg
+          if-no-files-found: error
