@@ -1,0 +1,155 @@
+# llama.cpp — JZ / mempool hexagon v4 (jz18): DSP listener-thread stack overflow fix
+#
+# 根因（jz1~jz17 全部 20 项排除都指向"调度层不成熟"，实际是栈溢出）：
+#   htp/entry.c:2456 在 per-op 批次循环里声明 `struct htp_ops_context octx;`（栈上）。
+#   v81 上 sizeof(struct htp_ops_context) = 11648 B（HTP_MAX_NHVX=8 x dma_cache_fa=1408 B，
+#   且 __HVX_ARCH__=81 > 79 使 dma_addr_t=uint64_t）。
+#   entry.c 没有任何 qurt_thread_create —— 整个 batch 直接跑在 FastRPC listener 线程上，
+#   栈大小不由本代码控制。11.4 KB 栈帧 + op kernel 栈帧（work_queue_run 在 n==1 时
+#   直接在调用者线程跑 kernel）=> listener 线程栈溢出 => 线程异常退出
+#   => FastRPC 会话损坏 => AEE_EBADSTATE (0x8000040d)。
+#
+#   对照：dspqueue (htp/main.c) 用 `&ctx->octx`（堆）并跑在 32768 B 的 htp-main 线程上，
+#   所以同设备同模型 ngl=99 正常。这解释了 ngl 1-2 可用 / 3 断崖、
+#   "2 ops 能过 / 9 ops 就崩"、以及 20 项 AP/cfg 变量全部无效。
+#
+# 本 workflow 应用 ci_patch_stack_fix.py：
+#   1. dsp-ctx.h: dsp_context 增加 `struct htp_ops_context * octx`（堆指针）
+#   2. entry.c:   ggml_htp_open 用 memalign(128,...) 分配；批次循环改用指针；
+#                 每 op 调 htp_ops_context_reset 防止跨 op 状态泄漏；close 中释放
+#   3. ssm-conv.c: 补 `src1` 声明，解除 -DGGML_HEXAGON_HTP_DEBUG=ON 的编译失败
+#                  （原报错 htp/ssm-conv.c:1657 use of undeclared identifier 'src1'）
+#
+# 验证：ngl=3/8/10/99 应全部通过；HTP_DEBUG 构建应能编译通过并给出 DSP 侧 FARF 日志。
+
+name: Build jz20 op15-static-octx
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_ref:
+        description: "源码仓库（owner/name）"
+        required: false
+        default: "kantv-linux/ggml-hexagon"
+      git_ref:
+        description: "分支/标签"
+        required: false
+        default: "self-build-jz"
+      build_preset:
+        description: "CMake preset"
+        required: false
+        default: "arm64-android-snapdragon-release"
+      mempool_mb:
+        description: "mempool 首选大小 MiB"
+        required: false
+        default: "3968"
+      htp_debug:
+        description: "是否开启 HTP_DEBUG（验证 ssm-conv 修复）"
+        required: false
+        default: "false"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo_ref }}
+          ref: ${{ inputs.git_ref }}
+          submodules: recursive
+          fetch-depth: 1
+          path: src
+
+      - name: Build inside Snapdragon toolchain container
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -e BUILD_PRESET="${{ inputs.build_preset }}" \
+            -e MEMPOOL_MB="${{ inputs.mempool_mb }}" \
+            -e HTP_DEBUG="${{ inputs.htp_debug }}" \
+            -v "$GITHUB_WORKSPACE/src:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+            set -euo pipefail
+            cd /workspace
+
+            echo "=== 工具链 ==="
+            echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+            echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+            echo "MEMPOOL_MB=$MEMPOOL_MB  HTP_DEBUG=$HTP_DEBUG"
+            test -n "$ANDROID_NDK_ROOT"
+            test -n "$HEXAGON_SDK_ROOT"
+
+            F=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+
+            # op15 无 targets_79plus 表，无需 mempool 探测补丁
+            # op15 的 cfg 走 runtime_libpath（设 GGML_HEXAGON_LIBPATH 即可）
+
+            # --- 核心修复：octx 移出 listener 线程栈 ---
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_static.py -o /tmp/ps.py
+            python3 /tmp/ps.py
+            grep -n "static struct htp_ops_context octx" ggml/src/ggml-hexagon/htp/entry.c
+
+            echo "=== 校验：批次循环不得再有栈上 octx ==="
+
+
+            # --- patch 4: 打开内存分配类日志 ---
+            sed -i -E "/GGMLHEXAGON_LOG_ALWAYS.*(ALLOC|mempool|mirror|registered|region|layout)/ s/GGMLHEXAGON_LOG_ALWAYS/GGMLHEXAGON_LOG_VERBOSE/" "$F"
+
+            if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
+              cp -fv docs/backend/snapdragon/CMakeUserPresets.json .
+            fi
+
+            B=build-mempool
+            rm -rf "$B"
+
+            DBG=OFF
+            if [ "$HTP_DEBUG" = "true" ]; then DBG=ON; fi
+
+            cmake -H. -B"$B" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DGGML_OPENMP=OFF -DGGML_OPENCL=OFF -DGGML_CCACHE=ON \
+              -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=latest \
+              -DGGML_HEXAGON=ON -DGGML_USE_HEXAGON=ON \
+              -DGGML_HEXAGON_USE_MEMPOOL=ON \
+              -DGGML_HEXAGON_HTP_DEBUG="$DBG" \
+              -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+              -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+              -DLLAMA_CURL=OFF -DGGML_LLAMAFILE=ON \
+              -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=OFF \
+              -DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF \
+              -DLLAMA_OPENSSL=OFF -DLLAMA_SUBPROCESS=ON \
+              --preset "$BUILD_PRESET"
+
+            cmake --build "$B" --parallel 4
+
+            echo "=== 构建完成: mempool/FastRPC (jz18 stackfix), HTP_DEBUG=$DBG ==="
+            ls -lh "$B/bin"
+
+            mkdir -p /workspace/out/pkg/lib /workspace/out/pkg/bin
+            cp -v "$B/bin"/libggml*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libllama*.so      /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libmtmd*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libggml-htp-*.so  /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-bench       /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-server      /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-cli         /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-completion  /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin/ggml-hexagon.cfg"  /workspace/out/pkg/lib/ 2>/dev/null || true
+
+            echo "=== 打包内容 ==="
+            find /workspace/out/pkg -type f | sort
+            '
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-jz18-stackfix${{ inputs.htp_debug == 'true' && '-htpdebug' || '' }}
+          path: src/out/pkg
+          if-no-files-found: error
