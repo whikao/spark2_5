@@ -129,11 +129,14 @@ jobs:
             python3 /tmp/po.py
 
             echo "=== 校验 4: octx 全量 memset 已插入 ==="
-            if ! grep -n 'memset(octx, 0, sizeof(struct htp_ops_context))' "$E"; then
+            # 注意：本 run 块外层被包进 bash -lc 单引号内，内层不可再出现单引号，
+            # 否则会截断外层引号导致 "syntax error near unexpected token ("。
+            # 全部改用双引号。
+            if ! grep -n "memset(octx, 0, sizeof(struct htp_ops_context))" "$E"; then
               echo "FAIL: build_htp_octx 未插入全量 memset"; exit 1
             fi
             echo "=== 校验 5: 旧的只清 spad.src 注释已被替换 ==="
-            if grep -n 'Avoid full-struct memset which' "$E"; then
+            if grep -n "Avoid full-struct memset which" "$E"; then
               echo "FAIL: 旧注释仍在，补丁未命中"; exit 1
             fi
 
