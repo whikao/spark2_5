@@ -280,8 +280,13 @@ F1_NEW = """    void * rpc_mempool_dsp_base;                // NPU-side VA from 
     void *   rpc_mempool_bases[HEX_MAX_POOLS] = { nullptr, nullptr, nullptr, nullptr };
     int      rpc_mempool_handles[HEX_MAX_POOLS] = { -1, -1, -1, -1 };"""
 
-# [F2] helpers for logical<->physical translation
-F2_OLD = """static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {"""
+# [F2] helpers for logical<->physical translation.
+# IMPORTANT: these must be defined BEFORE the first call site. The first
+# ggmlhexagon_pool_of_ptr() call lives inside ~ggml_backend_hexagon_buffer_context
+# (around :4774), which appears well above alloc_buffer (:5152). Defining the
+# helpers right before alloc_buffer caused "was not declared in this scope".
+# Anchor on the buffer_context struct instead, which sits above every call site.
+F2_OLD = """struct ggml_backend_hexagon_buffer_context {"""
 
 F2_NEW = """// [op15-ci] multipool: translate a logical pool offset into (pool_id, base ptr).
 // Logical space is a flat concatenation of equally sized pools, so the split is
@@ -325,7 +330,7 @@ static inline int ggmlhexagon_pool_of_ptr(struct ggml_backend_hexagon_context * 
     return -1;
 }
 
-static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {"""
+struct ggml_backend_hexagon_buffer_context {"""
 
 # [F3] alloc_buffer: base pointer via the pool helper
 F3_OLD = """    if (best_idx != (size_t)-1) {
