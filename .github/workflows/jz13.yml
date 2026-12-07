@@ -105,7 +105,7 @@ jobs:
             echo "=== 默认值补丁结果 ==="
             grep -nE "enable_opfusion|dsp_cache_mode         =|enable_graph_optimize|dump_diag_info" "$F" | head -6
             # [ci] 把内存分配类 ALWAYS 日志改成 VERBOSE，终端可见
-            sed -i -E '/GGMLHEXAGON_LOG_ALWAYS.*(ALLOC|mempool|mirror|registered|region|layout)/ s/GGMLHEXAGON_LOG_ALWAYS/GGMLHEXAGON_LOG_VERBOSE/' "$F"
+            sed -i -E "/GGMLHEXAGON_LOG_ALWAYS.*(ALLOC|mempool|mirror|registered|region|layout)/ s/GGMLHEXAGON_LOG_ALWAYS/GGMLHEXAGON_LOG_VERBOSE/" "$F"
 
             curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_cfgdir.py -o /tmp/pc.py
             python3 /tmp/pc.py
