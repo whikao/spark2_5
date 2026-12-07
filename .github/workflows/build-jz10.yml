@@ -1,0 +1,83 @@
+# kantv self-build-jz + op15 的 extended-VA 补丁
+# 目标：验证 "v81 上 tensor buffer VA 映射失败导致 EBADSTATE" 这个假设
+name: build-jz10-va
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: 拉取 kantv self-build-jz
+        run: |
+          git clone --filter=blob:none -b self-build-jz https://github.com/kantv-linux/ggml-hexagon.git src
+          cd src
+          git log -1 --format='%h %ad %s' --date=short
+
+      - name: 应用 op15 的 extended-VA 补丁
+        run: |
+          cd src
+          for c in 98173ab bed734a; do
+            echo "=== $c ==="
+            curl -sSL "https://github.com/gat45/ggml-hexagon-op15/commit/$c.patch" -o /tmp/$c.patch
+            head -3 /tmp/$c.patch
+            if git apply --3way /tmp/$c.patch 2>/tmp/err.txt; then
+              echo "applied $c"
+            else
+              echo "CONFLICT $c:"; cat /tmp/err.txt | head -10
+            fi
+          done
+          echo "=== 结果 ==="
+          grep -n "targets_79plus\|rpc_mempool_mib" ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp | head -5
+          git status --short | head -10
+
+      - name: 编译
+        run: |
+          cd src
+          if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then cp docs/backend/snapdragon/CMakeUserPresets.json .; fi
+          docker run --rm --platform linux/amd64 -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE/src:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+            set -euo pipefail
+            cd /workspace
+            apt-get update -qq && apt-get install -y -qq make > /dev/null
+            cmake -H. -B build-jz10 \
+              -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DGGML_OPENMP=OFF -DGGML_OPENCL=OFF -DGGML_CCACHE=ON \
+              -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=latest \
+              -DGGML_HEXAGON=ON -DGGML_USE_HEXAGON=ON \
+              -DGGML_HEXAGON_USE_MEMPOOL=ON \
+              -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+              -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+              -DLLAMA_CURL=OFF -DGGML_LLAMAFILE=ON \
+              -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=OFF \
+              -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+              -DLLAMA_OPENSSL=OFF -DLLAMA_SUBPROCESS=ON \
+              --preset arm64-android-snapdragon-release
+            cmake --build build-jz10 --parallel 4
+            mkdir -p /workspace/out/pkg/lib /workspace/out/pkg/bin
+            cp build-jz10/bin/libggml*.so build-jz10/bin/libllama*.so build-jz10/bin/libmtmd*.so /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp build-jz10/bin/ggml-hexagon.cfg /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp build-jz10/bin/llama-bench build-jz10/bin/llama-cli build-jz10/bin/llama-server build-jz10/bin/llama-completion /workspace/out/pkg/bin/ 2>/dev/null || true
+            ls -lh /workspace/out/pkg/lib | head -12
+            '
+
+      - name: 打包
+        run: |
+          cd src/out/pkg && tar czf ../../../jz10.tar.gz . && cd ../../.. && ls -lh jz10.tar.gz
+
+      - name: 上传
+        uses: actions/upload-artifact@v4
+        with:
+          name: jz10-va
+          path: jz10.tar.gz
+          retention-days: 30
