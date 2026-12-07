@@ -1,0 +1,198 @@
+# llama.cpp — JZ21 / op15 (gat45/ggml-hexagon-op15) mempool hexagon
+#
+# 相对 jz20 的修正（jz20 不可用的根因）
+# ----------------------------------------
+# jz20 的注释有两条错误断言，且漏了关键补丁：
+#
+#   1. "op15 无 targets_79plus 表" —— 错。表存在：
+#        ggml-hexagon-fastrpc.cpp:1604
+#        size_t targets_79plus[] = { 3968, 3840, 3072, 2560, 2048, 1536, 1024 };
+#      但首项已是 3968（v81 上 4032 会被 HAP_mmap2 拒绝），所以跳过补丁实际无害。
+#
+#   2. "op15 的 cfg 走 runtime_libpath（设 GGML_HEXAGON_LIBPATH 即可）" —— 错。
+#      op15 全库不存在 GGML_HEXAGON_LIBPATH。真实机制是 runtime_libpath，
+#      硬编码 /data/local/tmp/（:414 结构体默认 / :475 g_runtime_libpath_buf /
+#      :932 user_cfg）。它经 ggmlhexagon_set_runtime_path() (:1207) 变成
+#      LD_LIBRARY_PATH + ADSP_LIBRARY_PATH，是 FastRPC 定位 libggml-htp-v81.so
+#      的唯一途径。Termux 下 /data/local/tmp 不可写 =>
+#        skel 库找不到 -> remote_handle_open 失败 -> "failed to open domain 3(HTP)"
+#      而唯一入口 ggml_hexagon_set_runtime_libpath() (:1067) 全库无调用点（死 API），
+#      cfg 文件又在同一目录读不到 => 死锁。
+#      这就是 jz20 报 0x80000406 / failed to open domain 3(HTP) 的真正原因。
+#
+#   3. jz20 未修 entry.c 的 g_dsp_ctx 泄漏：open 在完成前就发布 ctx
+#      (:1448 / :1527 / :1534)，失败路径无清理 => 后续每次 open 都撞
+#      entry.c:1273 的 double-open 守卫返回 AEE_EITEMBUSY (0x80000406)，
+#      真实失败点被彻底掩盖。
+#
+# 本 workflow 应用 ci/patch_op15_cfgdir.py
+# ----------------------------------------
+#   [1] fastrpc.cpp 5 处：引入 GGML_HEXAGON_CFG_DIR，懒初始化 runtime_libpath，
+#       覆盖 :414 / :475 / :932 / :926 / :6952。未设环境变量时行为与原版完全一致。
+#   [2] entry.c 3 处：open 失败路径统一 g_dsp_ctx = NULL，消除 EITEMBUSY 掩盖。
+#
+# 关于 octx（jz20 打过 static 补丁）
+# ----------------------------------------
+# jz20 照搬 jz18 的 "octx 移出栈" 思路，但 op15 的 struct htp_ops_context
+# 不含 dma_cache_fa union（只有 src0..dst_spad + src[]/dst_dma[]），
+# 结构体远小于 jz18 的 11648 B，栈溢出风险低。本 workflow 不打该补丁，
+# 先跑通再决定。
+#
+# 相对 jz18 的收益
+# ----------------------------------------
+# op15 具备 jz18(self-build-jz) 没有的 MUL_MAT_ID 专用路径：
+#   :4557 s_op_validators[GGML_OP_MUL_MAT_ID] = hexagon_validate_mul_mat_id;
+#   （jz18 复用 hexagon_validate_mul_mat）
+# 配合仓库描述的四项修复：validator / setclocks fix / tiled-stride fixup /
+# NHMX kill-switch。MoE 模型（Qwen3-MoE、Mixtral）走 MUL_MAT_ID。
+#
+# 使用
+# ----------------------------------------
+#   export GGML_HEXAGON_CFG_DIR=/data/data/com.termux/files/home/llama-opt/lib
+#   （必须与 libggml-htp-v81.so 所在目录一致，且可写）
+#
+# 验证：ngl=3/8/10/99 应全部通过；MoE 模型应能加载并正确推理。
+
+name: Build jz21 op15-termux
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_ref:
+        description: "源码仓库（owner/name）"
+        required: false
+        default: "gat45/ggml-hexagon-op15"
+      git_ref:
+        description: "分支/标签"
+        required: false
+        default: "main"
+      build_preset:
+        description: "CMake preset"
+        required: false
+        default: "arm64-android-snapdragon-release"
+      htp_debug:
+        description: "是否开启 HTP_DEBUG"
+        required: false
+        default: "false"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo_ref }}
+          ref: ${{ inputs.git_ref }}
+          submodules: recursive
+          fetch-depth: 1
+          path: src
+
+      - name: Build inside Snapdragon toolchain container
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -e BUILD_PRESET="${{ inputs.build_preset }}" \
+            -e HTP_DEBUG="${{ inputs.htp_debug }}" \
+            -v "$GITHUB_WORKSPACE/src:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+            set -euo pipefail
+            cd /workspace
+
+            echo "=== 工具链 ==="
+            echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+            echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+            test -n "$ANDROID_NDK_ROOT"
+            test -n "$HEXAGON_SDK_ROOT"
+
+            F=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+            E=ggml/src/ggml-hexagon/htp/entry.c
+
+            echo "=== op15 基线核实（jz20 注释的两条断言）==="
+            echo "--- targets_79plus（jz20 称不存在）---"
+            grep -n "targets_79plus\[\]" "$F" || echo "WARN: 表不存在"
+            echo "--- GGML_HEXAGON_LIBPATH（jz20 称可设）---"
+            grep -rn "GGML_HEXAGON_LIBPATH" ggml/src/ggml-hexagon/ || echo "确认: 该变量在 op15 不存在"
+            echo "--- runtime_libpath 硬编码点 ---"
+            grep -n "data/local/tmp" "$F" || true
+
+            # --- 核心修复：Termux 可写目录 + g_dsp_ctx 泄漏 ---
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_cfgdir.py -o /tmp/pc.py
+            python3 /tmp/pc.py
+
+            echo "=== 校验 1: GGML_HEXAGON_CFG_DIR 已接入 ==="
+            grep -n "GGML_HEXAGON_CFG_DIR" "$F"
+            grep -n "hexagon_resolve_runtime_libpath" "$F"
+            echo "=== 校验 2: 硬编码 /data/local/tmp 已全部改为可配置 ==="
+            if grep -n "user_cfg = \"/data/local/tmp/\"" "$F"; then
+              echo "FAIL: :932 user_cfg 仍硬编码"; exit 1
+            fi
+            echo "=== 校验 3: open 失败路径已清空 g_dsp_ctx ==="
+            n_clean=$(grep -c "op15-ci\] clear global" "$E")
+            echo "清理点数量: $n_clean"
+            [ "$n_clean" -ge 3 ] || { echo "FAIL: 清理点不足"; exit 1; }
+            echo "=== 校验 4: double-open 守卫完好 ==="
+            grep -n "AEE_EITEMBUSY" "$E"
+            echo "=== 校验 5: MUL_MAT_ID 专用 validator 存在 ==="
+            grep -n "hexagon_validate_mul_mat_id" "$F" || echo "WARN: 未找到专用 validator"
+
+            # --- patch: 打开内存分配类日志 ---
+            sed -i -E "/GGMLHEXAGON_LOG_ALWAYS.*(ALLOC|mempool|mirror|registered|region|layout)/ s/GGMLHEXAGON_LOG_ALWAYS/GGMLHEXAGON_LOG_VERBOSE/" "$F"
+
+            if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
+              cp -fv docs/backend/snapdragon/CMakeUserPresets.json .
+            fi
+
+            B=build-mempool
+            rm -rf "$B"
+
+            DBG=OFF
+            if [ "$HTP_DEBUG" = "true" ]; then DBG=ON; fi
+
+            cmake -H. -B"$B" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DGGML_OPENMP=OFF -DGGML_OPENCL=OFF -DGGML_CCACHE=ON \
+              -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=latest \
+              -DGGML_HEXAGON=ON -DGGML_USE_HEXAGON=ON \
+              -DGGML_HEXAGON_USE_MEMPOOL=ON \
+              -DGGML_HEXAGON_HTP_DEBUG="$DBG" \
+              -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+              -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+              -DLLAMA_CURL=OFF -DGGML_LLAMAFILE=ON \
+              -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=OFF \
+              -DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF \
+              -DLLAMA_OPENSSL=OFF -DLLAMA_SUBPROCESS=ON \
+              --preset "$BUILD_PRESET"
+
+            cmake --build "$B" --parallel 4
+
+            echo "=== 构建完成: op15 mempool/FastRPC (jz21), HTP_DEBUG=$DBG ==="
+            ls -lh "$B/bin"
+
+            mkdir -p /workspace/out/pkg/lib /workspace/out/pkg/bin
+            cp -v "$B/bin"/libggml*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libllama*.so      /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libmtmd*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libggml-htp-*.so  /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-bench       /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-server      /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-cli         /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-completion  /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin/ggml-hexagon.cfg"  /workspace/out/pkg/lib/ 2>/dev/null || true
+
+            echo "=== 打包内容 ==="
+            find /workspace/out/pkg -type f | sort
+            '
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-jz21-op15${{ inputs.htp_debug == 'true' && '-htpdebug' || '' }}
+          path: src/out/pkg
+          if-no-files-found: error
