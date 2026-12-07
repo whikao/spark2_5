@@ -1,0 +1,167 @@
+# llama.cpp — JZ / FastRPC-mempool hexagon 版 v3
+#
+# v3 相对 v2：
+#   + 新增输入 mempool_mb：构建前 patch 源码里的 mempool 探测表首项
+#     （v81 上 4032 MiB 会被 DSP 的 HAP_mmap2 拒绝，报 0x80000401=AEE_EFAILED）
+#
+# 构建变体：GGML_HEXAGON_USE_MEMPOOL=ON -> mempool/FastRPC 实现（JZ）
+# 产物：bin/{llama-bench,llama-server,llama-cli,llama-completion} + lib/*.so（含 v73/v75/v79/v81 skel）
+
+name: Build jz16 reset-nonfatal
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_ref:
+        description: "源码仓库（owner/name）"
+        required: false
+        default: "kantv-linux/ggml-hexagon"
+      git_ref:
+        description: "分支/标签"
+        required: false
+        default: "self-build-jz"
+      build_preset:
+        description: "CMake preset"
+        required: false
+        default: "arm64-android-snapdragon-release"
+      mempool_mb:
+        description: "mempool 首选大小 MiB（kantv 分支用；op15 分支用运行时 env）"
+        required: false
+        default: "3968"
+      patch_mempool:
+        description: "是否给 kantv 分支打 mempool 补丁（op15/gat45 分支请填 false）"
+        required: false
+        default: "true"
+      skel_dir:
+        description: "把 skel URI 的 file:/// 前缀改成本机绝对目录（op15 用，如 /data/data/com.termux/files/home/llama-opt/lib）"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo_ref }}
+          ref: ${{ inputs.git_ref }}
+          submodules: recursive
+          fetch-depth: 1
+          path: src
+
+      - name: Build inside Snapdragon toolchain container
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -e BUILD_PRESET="${{ inputs.build_preset }}" \
+            -e MEMPOOL_MB="${{ inputs.mempool_mb }}" \
+            -e PATCH_MEMPOOL="${{ inputs.patch_mempool }}" \
+            -e SKEL_DIR="${{ inputs.skel_dir }}" \
+            -v "$GITHUB_WORKSPACE/src:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+            set -euo pipefail
+            cd /workspace
+
+            echo "=== 工具链 ==="
+            echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+            echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+            echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+            echo "MEMPOOL_MB=$MEMPOOL_MB"
+            test -n "$ANDROID_NDK_ROOT"
+            test -n "$HEXAGON_SDK_ROOT"
+
+            if [ "${PATCH_MEMPOOL}" = "true" ]; then
+            # patch mempool 探测表首项（用 sed，避免 heredoc 缩进问题）
+            F=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+            sed -i "s/size_t targets_79plus\[\] = { 4032, 3968, 3840, 3072, 2048 };/size_t targets_79plus[] = { ${MEMPOOL_MB}, 3968, 3840, 3072, 2048 };/" "$F"
+            echo "=== 补丁结果 ==="
+            grep -n "targets_79plus" "$F" | head -2
+            grep -q "{ ${MEMPOOL_MB}, 3968" "$F" || { echo "patch failed"; exit 1; }
+            else
+              echo "=== 跳过 mempool 补丁（PATCH_MEMPOOL=false）==="
+            fi
+
+            if [ -n "${SKEL_DIR}" ]; then
+              # 关键：补上 DSP 库搜索路径 ioctl（op15 分支缺失）
+              curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15.py -o /tmp/patch_op15.py
+              python3 /tmp/patch_op15.py "$SKEL_DIR"
+              F2=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+              sed -i "s|file:///libggml-htp-v|file://${SKEL_DIR}/libggml-htp-v|" "$F2"
+              echo "=== skel URI 补丁 ==="
+              grep -n "file://" "$F2" | head -3
+            fi
+
+            # [ci] 改内置默认值（Android 上 cfg 从 /data/local/tmp 读，Termux 不可写）
+            F=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+            sed -i "s/\.enable_opfusion        = 1,/.enable_opfusion        = 0,/" "$F"
+            sed -i "s/\.dsp_cache_mode         = 5,/.dsp_cache_mode         = 0,/" "$F"
+            sed -i "s/\.enable_graph_optimize  = 1,/.enable_graph_optimize  = 0,/" "$F"
+            sed -i "s/\.dump_diag_info         = 0,/.dump_diag_info         = 1,/" "$F"
+            echo "=== 默认值补丁结果 ==="
+            grep -nE "enable_opfusion|dsp_cache_mode         =|enable_graph_optimize|dump_diag_info" "$F" | head -6
+            # [ci] 把内存分配类 ALWAYS 日志改成 VERBOSE，终端可见
+            sed -i -E "/GGMLHEXAGON_LOG_ALWAYS.*(ALLOC|mempool|mirror|registered|region|layout)/ s/GGMLHEXAGON_LOG_ALWAYS/GGMLHEXAGON_LOG_VERBOSE/" "$F"
+
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_reset16.py -o /tmp/pr16.py
+            python3 /tmp/pr16.py
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_batchlog.py -o /tmp/pb.py
+            python3 /tmp/pb.py
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_cfgdir.py -o /tmp/pc.py
+            python3 /tmp/pc.py
+            grep -n "GGML_HEXAGON_CFG_DIR" "$F" | head -2
+
+            if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
+              cp -fv docs/backend/snapdragon/CMakeUserPresets.json .
+            fi
+
+            B=build-mempool
+            rm -rf "$B"
+
+            cmake -H. -B"$B" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DGGML_OPENMP=OFF -DGGML_OPENCL=OFF -DGGML_CCACHE=ON \
+              -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=latest \
+              -DGGML_HEXAGON=ON -DGGML_USE_HEXAGON=ON \
+              -DGGML_HEXAGON_USE_MEMPOOL=ON \
+              -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+              -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+              -DLLAMA_CURL=OFF -DGGML_LLAMAFILE=ON \
+              -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=OFF \
+              -DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF \
+              -DLLAMA_OPENSSL=OFF -DLLAMA_SUBPROCESS=ON \
+              --preset "$BUILD_PRESET"
+
+            cmake --build "$B" --parallel 4
+
+            echo "=== 构建变体: mempool/FastRPC (GGML_HEXAGON_USE_MEMPOOL=ON), first target ${MEMPOOL_MB} MiB ==="
+            ls -lh "$B/bin"
+
+            mkdir -p /workspace/out/pkg/lib /workspace/out/pkg/bin
+            cp -v "$B/bin"/libggml*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libllama*.so      /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libmtmd*.so       /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/libggml-htp-*.so  /workspace/out/pkg/lib/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-bench       /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-server      /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-cli         /workspace/out/pkg/bin/ 2>/dev/null || true
+            cp -v "$B/bin"/llama-completion  /workspace/out/pkg/bin/ 2>/dev/null || true
+
+            cp -v "$B/bin/ggml-hexagon.cfg" /workspace/out/pkg/lib/ 2>/dev/null || true
+
+            echo "=== 打包内容 ==="
+            find /workspace/out/pkg -type f | sort
+            '
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-jz-mempool-hexagon-mb${{ inputs.mempool_mb }}
+          path: src/out/pkg
+          if-no-files-found: error
