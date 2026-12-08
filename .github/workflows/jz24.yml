@@ -167,6 +167,9 @@ jobs:
               echo "FAIL: POOLS env 未接入"; exit 1
             fi
             echo "=== 校验 7b: multipool 块必须无条件执行（汇总日志在 for 循环外）==="
+            # 判据用「缩进」而不是「行距」：for 循环体是 16 空格，循环外是 12 空格。
+            # 行距会随补丁内容增减而漂移（safety net 就把间隔从 7 撑到了 22），
+            # 缩进才是「是否被误包进 for 循环」的稳定信号。
             sum_line=$(grep -nF "multipool: %u pool(s)" "$F" | head -1 | cut -d: -f1)
             lay_line=$(grep -nF "mempool layout: total" "$F" | head -1 | cut -d: -f1)
             echo "汇总日志行=$sum_line  layout 行=$lay_line"
@@ -174,9 +177,20 @@ jobs:
               if [ "$sum_line" -ge "$lay_line" ]; then
                 echo "FAIL: 汇总日志应位于 mempool layout 之前"; exit 1
               fi
-              gap=$((lay_line - sum_line))
-              echo "汇总->layout 间隔: $gap 行"
-              [ "$gap" -le 12 ] || { echo "FAIL: 间隔过大($gap)，汇总日志可能被包进条件块"; exit 1; }
+              ind=$(sed -n "${sum_line}p" "$F" | sed -E "s/[^ ].*//" | wc -c)
+              ind=$((ind - 1))
+              echo "汇总日志缩进=$ind 空格（for 循环外应为 12）"
+              [ "$ind" -le 12 ] || { echo "FAIL: 汇总日志缩进过深($ind)，可能被包进 for 循环"; exit 1; }
+            fi
+            # 逻辑空间扩大赋值必须存在，且 >=2 处（widening tail + safety net 兜底）
+            n_len=$(grep -cF "ctx->rpc_mempool_len      = total;" "$F" || true)
+            echo "rpc_mempool_len = total 赋值点: $n_len"
+            [ "$n_len" -ge 2 ] || { echo "FAIL: 缺少 safety net 兜底赋值点（应 >=2，实际 $n_len）"; exit 1; }
+            if ! grep -nF "multipool safety net" "$F"; then
+              echo "FAIL: multipool safety net 缺失（jz24b 曾出现 widening tail 丢失）"; exit 1
+            fi
+            if ! grep -nF "multipool: widening logical len" "$F"; then
+              echo "FAIL: safety net 诊断日志缺失（无法从 logcat 判断兜底是否触发）"; exit 1
             fi
             echo "=== 校验 8: 旧单池范围判断已全部清除（关键回归点）==="
             n_old=$(grep -c "dp >= base && dp < end" "$F" || true)
@@ -231,6 +245,7 @@ jobs:
             chk_log "multipool: %u pool(s)"
             chk_log "multipool: pool %d registered"
             chk_log "multipool: pool %d alloc"
+            chk_log "multipool: widening logical len"
             chk_log "registered mempool base"
             chk_log "mempool layout: total"
 
