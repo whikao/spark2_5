@@ -199,6 +199,24 @@ jobs:
             n_ion=$(grep -c "ion_base && " "$F" || true)
             echo "残留 ion_base 旧判断: $n_ion"
             [ "$n_ion" -eq 0 ] || { echo "FAIL: mirror/alloc 仍有旧范围判断"; exit 1; }
+            echo "=== 校验 8b: 逻辑偏移不得直接加到池0基址（jz24d SIGSEGV 回归点）==="
+            # mirror 写入 / batch descriptor / mirror 回读三处曾用 rpc_mempool + 逻辑偏移，
+            # 多池下偏移 > stride 时越界（2x3064MiB 加载阶段 SIGSEGV）。必须走 pool_ptr。
+            n_direct=$(grep -cE "\(char \*\)ctx->rpc_mempool \+ (moff|batch_offset)|\(uint8_t \*\)ctx->rpc_mempool \+ batch_offset" "$F" || true)
+            echo "残留直接偏移用法: $n_direct"
+            [ "$n_direct" -eq 0 ] || { echo "FAIL: 仍有逻辑偏移直接加池0基址（多池下越界）"; exit 1; }
+            n_pp=$(grep -cF "ggmlhexagon_pool_ptr(ctx" "$F" || true)
+            echo "pool_ptr 调用点: $n_pp"
+            [ "$n_pp" -ge 5 ] || { echo "FAIL: pool_ptr 调用点不足（应 >=5，实际 $n_pp）"; exit 1; }
+            echo "=== 校验 8c: 跨池边界守卫（jz24d SIGSEGV 根因）==="
+            # pool_ptr 只映射起始偏移；跨 stride 边界的 buffer 仍会跑出该池映射，
+            # alloc_buffer 的 memset 直接踩未映射内存。所有分配点必须先问 range_ok。
+            if ! grep -nF "static inline bool ggmlhexagon_pool_range_ok" "$F"; then
+              echo "FAIL: 缺少 pool_range_ok 辅助函数"; exit 1
+            fi
+            n_rg=$(grep -cF "ggmlhexagon_pool_range_ok(ctx" "$F" || true)
+            echo "range_ok 调用点: $n_rg"
+            [ "$n_rg" -ge 4 ] || { echo "FAIL: 跨池守卫不足（应 >=4：reuse/bump/mirror/batch，实际 $n_rg）"; exit 1; }
             echo "=== 校验 9: MMID repack guard 仍在（jz23 基线）==="
             if ! grep -n "mmid repack guard" "$F"; then
               echo "FAIL: MMID guard 丢失"; exit 1
