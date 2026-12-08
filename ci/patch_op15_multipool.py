@@ -682,6 +682,26 @@ F19_NEW = """        const char * mem_type = "heap";
             mem_type = "mempool";
         }"""
 
+# [F20] Phase-5 mirror write: resolve the owning pool instead of indexing
+# pool 0's base with a logical offset. moff lives in the widened logical
+# space, so pool 0's base + moff walks off the mapping once moff > stride
+# (observed: SIGSEGV during model load with 2 x 3064 MiB).
+F20_OLD = """        uint32_t moff = (uint32_t)aligned_offset;
+        void * ion_buf = (char *)ctx->rpc_mempool + moff;"""
+F20_NEW = """        uint32_t moff = (uint32_t)aligned_offset;
+        // [op15-ci] multipool: mirror offsets are logical; resolve the pool.
+        void * ion_buf = ggmlhexagon_pool_ptr(ctx, (size_t)moff, nullptr);"""
+
+# [F21] batch descriptor is bump-allocated in logical space too.
+F21_OLD = """    uint8_t *ion_batch = (uint8_t *)ctx->rpc_mempool + batch_offset;"""
+F21_NEW = """    // [op15-ci] multipool: batch descriptor offset is logical; resolve the pool.
+    uint8_t *ion_batch = (uint8_t *)ggmlhexagon_pool_ptr(ctx, batch_offset, nullptr);"""
+
+# [F22] mirror copy-back reads from the logical offset as well.
+F22_OLD = """            memmove(orig_data, (const char *)ctx->rpc_mempool + moff, max_len);"""
+F22_NEW = """            // [op15-ci] multipool: read back from the owning pool.
+            memmove(orig_data, ggmlhexagon_pool_ptr(ctx, (size_t)moff, nullptr), max_len);"""
+
 PATCHES = [
     ("dsp-ctx.h", H, H1_OLD, H1_NEW, "HEX_MAX_POOLS"),
     ("dsp-ctx.h", H, H2_OLD, H2_NEW, "descriptor pool_id"),
@@ -712,6 +732,9 @@ PATCHES = [
     ("fastrpc.cpp", F, F17_OLD, F17_NEW, "mirror scan in-pool"),
     ("fastrpc.cpp", F, F18_OLD, F18_NEW, "mirror offset in-pool"),
     ("fastrpc.cpp", F, F19_OLD, F19_NEW, "alloc log in-pool"),
+    ("fastrpc.cpp", F, F20_OLD, F20_NEW, "mirror write pool ptr"),
+    ("fastrpc.cpp", F, F21_OLD, F21_NEW, "batch desc pool ptr"),
+    ("fastrpc.cpp", F, F22_OLD, F22_NEW, "mirror copyback pool ptr"),
 ]
 
 # Applied after the single-hit patches, with replace_all (17 identical sites).
