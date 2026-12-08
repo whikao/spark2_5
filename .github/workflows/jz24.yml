@@ -133,6 +133,13 @@ jobs:
             curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_multipool.py -o /tmp/pp.py
             python3 /tmp/pp.py
 
+            # --- 核心修复 4: 64 位寻址（突破 4 GiB 池上限，ngl=22 使能）---
+            # htp_tensor.data 本来就是 uint64_t，op15 把它回退成 (uint32_t) 强转。
+            # EXTENDED 映射把池基址放到 4 GiB 以上后，每个张量指针都被截断，
+            # 这就是单池 6010 连 ngl=16 都崩的原因（基址本身就超 32 位，与偏移无关）。
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_addr64.py -o /tmp/pa.py
+            python3 /tmp/pa.py
+
             D=ggml/src/ggml-hexagon/htp/dsp-ctx.h
 
             echo "=== 校验 4: 描述符 pool_id 与 HEX_MAX_POOLS ==="
@@ -220,6 +227,36 @@ jobs:
             echo "=== 校验 9: MMID repack guard 仍在（jz23 基线）==="
             if ! grep -n "mmid repack guard" "$F"; then
               echo "FAIL: MMID guard 丢失"; exit 1
+            fi
+
+            echo "=== 校验 10: 64 位寻址（jz24e 单池 6010 崩在 32 位截断）==="
+            IDL=ggml/src/ggml-hexagon/htp/ggml_htp.idl
+            if grep -n "(uint32_t)(uintptr_t)(ion_base" "$E"; then
+              echo "FAIL: DSP 侧张量指针仍被截断到 32 位"; exit 1
+            fi
+            if ! grep -n "uint64_t data_offset;" "$D"; then
+              echo "FAIL: 描述符 data_offset 未拓宽到 64 位"; exit 1
+            fi
+            if ! grep -n "batch_offset_hi" "$IDL"; then
+              echo "FAIL: IDL execute_batch 未加 batch_offset_hi"; exit 1
+            fi
+            if grep -n "uint32_t batch_offset = (uint32_t)" "$F"; then
+              echo "FAIL: AP 侧 batch_offset 仍被截断"; exit 1
+            fi
+            # batch descriptor 分配在权重之后，>4 GiB 逻辑空间必须传高 32 位。
+            n_call=$(grep -c "ggml_htp_execute_batch(ctx->ggmlop_handle" "$F" || true)
+            echo "execute_batch 调用点: $n_call（应为 5）"
+            [ "$n_call" -eq 5 ] || { echo "FAIL: 调用点数量异常（应 5，实际 $n_call）"; exit 1; }
+            # ABI 守卫：data_offset 拓宽后 sizeof 从 116 变 120，AP(aarch64) 与
+            # DSP(Hexagon) 若不一致会让整张 tensor 表错位，必须在运行时拦下。
+            if ! grep -nF "descriptor ABI mismatch" "$E"; then
+              echo "FAIL: DSP 侧缺少描述符 ABI 守卫"; exit 1
+            fi
+            if ! grep -nF "hdr->reserved     = (uint32_t)sizeof(hex_tensor_desc);" "$F"; then
+              echo "FAIL: AP 侧未发布描述符大小"; exit 1
+            fi
+            if grep -nF "off=0x%x ptr=%p" "$E"; then
+              echo "FAIL: 诊断日志仍用 32 位格式符打印 data_offset"; exit 1
             fi
 
             echo "=== 校验 1: GGML_HEXAGON_CFG_DIR 已接入 ==="
