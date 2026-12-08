@@ -153,6 +153,20 @@ jobs:
             curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_gen_addr64.py -o /tmp/pg.py
             python3 /tmp/pg.py
 
+            # --- 核心修复 5: repack 偏移表 64 位（突破 ngl=17 的 4 GiB repack 边界）---
+            # addr64 把 descriptor 的 data_offset 放宽到 64 位，但 tiled/repacked
+            # 权重走的是 ctx->tiled_ion_offsets 这张 map，而它的值类型仍是
+            # uint32_t：偏移在**写入**时就被截断，之后 A3 的 (uint64_t)it->second
+            # 只是在放宽一个已经丢了高位的值。
+            #   fastrpc.cpp:333   std::unordered_map<const void *, uint32_t> tiled_ion_offsets;
+            #   fastrpc.cpp:6101  ctx->tiled_ion_offsets[t->data] = (uint32_t)tiled_off;
+            # 实测 ngl=17 时 cum_repack_bytes=4257824768（3.96 GiB）贴着 4 GiB，
+            # 之后 96 个 MUL_MAT_ID 被判 not_repacked -> compute status -1 -> ret=-3。
+            # ngl=16 的 repack 总量在 4 GiB 以内，所以只有 16 可用。
+            # 必须在 addr64 之后应用（写入语句已被 multipool F10 改过形状）。
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_repack_off64.py -o /tmp/pr.py
+            python3 /tmp/pr.py
+
             D=ggml/src/ggml-hexagon/htp/dsp-ctx.h
 
             echo "=== 校验 4: 描述符 pool_id 与 HEX_MAX_POOLS ==="
@@ -368,6 +382,19 @@ jobs:
               echo "FAIL: skel methods[] 仍是 2 参数条目（primIn 8 字节）"; exit 1
             fi
             echo "  [ok] gen 三件套均为 3 参数 execute_batch"
+
+            echo "=== 校验 12: repack 偏移表已 64 位（ngl>=17 使能）==="
+            FR=ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+            if grep -q "unordered_map<const void \*, uint32_t> tiled_ion_offsets" "$FR"; then
+              echo "FAIL: tiled_ion_offsets 值类型仍是 uint32_t（repack 偏移写入即截断）"; exit 1
+            fi
+            if grep -q "tiled_ion_offsets\[t->data\] = (uint32_t)" "$FR"; then
+              echo "FAIL: tiled_ion_offsets 写入仍是 (uint32_t) 强转"; exit 1
+            fi
+            if ! grep -q "unordered_map<const void \*, uint64_t> tiled_ion_offsets" "$FR"; then
+              echo "FAIL: 未找到 uint64_t 版 tiled_ion_offsets 声明"; exit 1
+            fi
+            echo "  [ok] repack 偏移表为 64 位"
 
             echo "=== 构建完成: op15 mempool/FastRPC (jz24 multipool), HTP_DEBUG=$DBG ==="
             ls -lh "$B/bin"
