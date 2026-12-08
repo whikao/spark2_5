@@ -544,7 +544,23 @@ F12_NEW = """        GGMLHEXAGON_LOG_ALWAYS("registered mempool base via scalar 
             ctx->rpc_mempool_len      = total;
         }
 
+
+        // [op15-ci] multipool safety net: if the widening tail above was lost
+        // (observed on jz24b: pool 1 registered yet layout still 3960MB), the
+        // extra pools stay allocated but unreachable. Recompute from
+        // n_pools/stride, which the register loop sets unconditionally.
+        if (ctx->rpc_mempool_n_pools > 1 && ctx->rpc_mempool_stride > 0) {
+            const size_t total = ctx->rpc_mempool_stride * (size_t)ctx->rpc_mempool_n_pools;
+            if (ctx->rpc_mempool_len < total) {
+                GGMLHEXAGON_LOG_ALWAYS("multipool: widening logical len %zu -> %zu MiB (%u pools)",
+                                       ctx->rpc_mempool_len / SIZE_IN_MB, total / SIZE_IN_MB,
+                                       ctx->rpc_mempool_n_pools);
+                ctx->rpc_mempool_capacity = total + (8 * SIZE_IN_MB);
+                ctx->rpc_mempool_len      = total;
+            }
+        }
         GGMLHEXAGON_LOG_ALWAYS("mempool layout: total=%zuMB", ctx->rpc_mempool_len / SIZE_IN_MB);"""
+
 
 # [F13] deinit releases every pool
 F13_OLD = """static void ggmlhexagon_deinit_rpcmempool(ggml_backend_hexagon_context * ctx) {
