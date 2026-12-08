@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-op15 MMID not_repacked diagnostics (jz24h)
+op15 MMID not_repacked diagnostics (jz24i)
 
 Problem
 -------
@@ -31,12 +31,26 @@ apart the three very different situations that all produce it:
 Only (a) is the graceful-degradation case the guard was written for. (b) and
 (c) are bugs: the tensor is routed to CPU or left RAW, and the graph fails.
 
-This patch adds one WARN line at the rejection site that reports, for the
-rejected src0:
-  * buft name + whether it is hexagon / hexagon-repack,
-  * the data pointer's pool id via ggmlhexagon_pool_of_ptr(),
-  * whether the data pointer falls inside the repack buffer's own range,
-  * the tensor name.
+Why LOG_VERBOSE and not LOG_WARN
+--------------------------------
+v1 of this patch emitted through GGMLHEXAGON_LOG_WARN. That was useless in
+practice: ggmlhexagon_log_internal() begins with
+
+    if (0 == g_hexagon_appcfg.dump_debug_info) {
+        return;
+    }
+
+so with the shipped cfg (dump_debug_info = 0) every single diagnostic line --
+including [mmidprobe] and [mmiddiag] -- was silently discarded. Field runs
+produced `notrep_rej=96` in the mmid route summary yet zero diagnostic detail.
+
+GGMLHEXAGON_LOG_VERBOSE goes through ggmlhexagon_log_always_internal(), which
+bypasses that gate and writes to BOTH the terminal and adb logcat. That is why
+ggmlhexagon_dump_perf_stats() output is visible with dump_debug_info = 0.
+Switching this diagnostic to the always channel makes it observable without
+touching the cfg, so dump_debug_info can stay at 0.
+
+Output is capped at 256 lines so a pathological model cannot flood the log.
 
 It changes no control flow: the same reject() is still returned.
 """
@@ -45,7 +59,7 @@ import io
 import os
 import sys
 
-MARK = "op15-ci-mmid-diag"
+MARK = "op15-ci-mmid-diag-v2"
 
 F = "ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp"
 
@@ -61,53 +75,69 @@ D1_OLD = """            if (src0->buffer && !ggml_backend_buffer_is_hexagon_repa
 D1_NEW = """            if (src0->buffer && !ggml_backend_buffer_is_hexagon_repack(src0->buffer)) {
                 /* [%s] classify WHY this weight is not in the repack buft.
                  *
-                 * Only ggml_backend_buffer_is_hexagon_repack() is declared above
-                 * this validator (line ~100); ggml_backend_buft_is_hexagon() and
-                 * ggmlhexagon_pool_of_ptr() are defined further down (5198 /
-                 * multipool F2), so they are NOT callable here. The pool test is
-                 * therefore inlined against rpc_mempool (pool 0) plus, when
-                 * multipool is active, every entry of rpc_mempool_bases[].
+                 * Emitted on the ALWAYS channel (GGMLHEXAGON_LOG_VERBOSE) on
+                 * purpose: the gated channel returns immediately when cfg
+                 * dump_debug_info == 0, which silently swallowed the v1
+                 * LOG_WARN version of this diagnostic. The always channel
+                 * reaches both the terminal and logcat, so dump_debug_info
+                 * can stay at 0.
                  *
-                 * pool_id=-1 means the data pointer is outside every pool, i.e.
-                 * set_tensor took its memcpy branch and the bytes are still RAW
-                 * ggml -- that is the dangerous case, not graceful degradation. */
+                 * pool_id=-1  -> data pointer is outside every registered pool,
+                 *                so the bytes are still RAW ggml, not tiled.
+                 *                That is the dangerous case, not graceful
+                 *                degradation.
+                 * pool_id>=0  -> the weight IS in the pool but its buffer is
+                 *                not the repack buft, i.e. llama.cpp routed it
+                 *                to the plain hexagon buft and set_tensor
+                 *                never repacked it.
+                 *
+                 * Only the buft-pointer comparison is declared above this
+                 * validator, so the pool test is inlined here against
+                 * rpc_mempool (pool 0) plus, when multipool is active, every
+                 * entry of rpc_mempool_bases[]. */
                 {
-                    const char * buft_name = src0->buffer->buft
-                        ? src0->buffer->buft->iface.get_name(src0->buffer->buft)
-                        : "(null buft)";
-                    const void * dp = (const void *)src0->data;
-                    int      pool_id = -1;
-                    size_t   pool_off = 0;
-                    {
-                        const char * p = (const char *)dp;
-                        const char * b0 = (const char *)ctx->rpc_mempool;
-                        if (b0 && p >= b0 && p < b0 + (ptrdiff_t)ctx->rpc_mempool_len) {
-                            pool_id  = 0;
-                            pool_off = (size_t)(p - b0);
-                        } else if (ctx->rpc_mempool_n_pools > 1) {
-                            for (uint32_t i = 1; i < ctx->rpc_mempool_n_pools; i++) {
-                                const char * bi = (const char *)ctx->rpc_mempool_bases[i];
-                                if (!bi) continue;
-                                if (p >= bi && p < bi + (ptrdiff_t)ctx->rpc_mempool_stride) {
-                                    pool_id  = (int)i;
-                                    pool_off = (size_t)i * ctx->rpc_mempool_stride + (size_t)(p - bi);
-                                    break;
+                    static uint64_t s_mmid_diag_lines = 0;
+                    if (s_mmid_diag_lines < 256) {
+                        s_mmid_diag_lines++;
+                        const char * buft_name = src0->buffer->buft
+                            ? src0->buffer->buft->iface.get_name(src0->buffer->buft)
+                            : "(null buft)";
+                        const void * dp = (const void *)src0->data;
+                        int      pool_id = -1;
+                        size_t   pool_off = 0;
+                        {
+                            const char * p = (const char *)dp;
+                            const char * b0 = (const char *)ctx->rpc_mempool;
+                            if (b0 && p >= b0 && p < b0 + (ptrdiff_t)ctx->rpc_mempool_len) {
+                                pool_id  = 0;
+                                pool_off = (size_t)(p - b0);
+                            } else if (ctx->rpc_mempool_n_pools > 1) {
+                                for (uint32_t i = 1; i < ctx->rpc_mempool_n_pools; i++) {
+                                    const char * bi = (const char *)ctx->rpc_mempool_bases[i];
+                                    if (!bi) continue;
+                                    if (p >= bi && p < bi + (ptrdiff_t)ctx->rpc_mempool_stride) {
+                                        pool_id  = (int)i;
+                                        pool_off = (size_t)i * ctx->rpc_mempool_stride + (size_t)(p - bi);
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        GGMLHEXAGON_LOG_VERBOSE(
+                            "[mmiddiag] not_repacked name=%%s buft=%%s data=%%p "
+                            "pool_id=%%d pool_off=%%zu n_pools=%%u pool_len=%%zu stride=%%zu "
+                            "nbytes=%%zu ne=[%%d,%%d,%%d,%%d] buf_base=%%p buf_size=%%zu",
+                            src0->name ? src0->name : "(unnamed)",
+                            buft_name, dp, pool_id, pool_off,
+                            (unsigned)ctx->rpc_mempool_n_pools,
+                            (size_t)ctx->rpc_mempool_len,
+                            (size_t)ctx->rpc_mempool_stride,
+                            (size_t)ggml_nbytes(src0),
+                            (int)src0->ne[0], (int)src0->ne[1],
+                            (int)src0->ne[2], (int)src0->ne[3],
+                            src0->buffer->iface.get_base(src0->buffer),
+                            (size_t)src0->buffer->size);
                     }
-                    GGMLHEXAGON_LOG_WARN(
-                        "[mmiddiag] not_repacked name=%%s buft=%%s data=%%p "
-                        "pool_id=%%d pool_off=%%zu n_pools=%%u pool_len=%%zu stride=%%zu "
-                        "nbytes=%%zu ne=[%%d,%%d,%%d,%%d]",
-                        src0->name ? src0->name : "(unnamed)",
-                        buft_name, dp, pool_id, pool_off,
-                        (unsigned)ctx->rpc_mempool_n_pools,
-                        (size_t)ctx->rpc_mempool_len,
-                        (size_t)ctx->rpc_mempool_stride,
-                        (size_t)ggml_nbytes(src0),
-                        (int)src0->ne[0], (int)src0->ne[1],
-                        (int)src0->ne[2], (int)src0->ne[3]);
                 }
                 return reject("not_repacked", &ctx->n_mmid_reject_notrep);
             }""" % MARK
@@ -141,6 +171,11 @@ def check():
         print("FAIL: 找到 %s 标记但诊断代码不完整（部分还原？）" % MARK)
         return False
 
+    # v1 marker present means the anchor is gone; a fresh checkout is required.
+    if "op15-ci-mmid-diag" in src and D1_OLD not in src:
+        print("FAIL: 检测到 v1 诊断已应用，锚点已消失（需在干净 checkout 上重新应用）")
+        return False
+
     # sanity: the guard must be present first
     if D1_OLD not in src:
         print("FAIL: 未找到 guard 的 not_repacked 拒绝点")
@@ -171,6 +206,12 @@ def apply():
     out = srcs[F]
     if "mmiddiag] not_repacked name=" not in out:
         print("FAIL: 诊断日志未写入")
+        return False
+
+    # The diagnostic must be on the always channel, otherwise dump_debug_info=0
+    # swallows it again (this is exactly what broke v1).
+    if "GGMLHEXAGON_LOG_VERBOSE(\n                            \"[mmiddiag]" not in out:
+        print("FAIL: 诊断未走 always 通道（dump_debug_info=0 时会被吞）")
         return False
 
     # Only the block this patch inserted may not reference functions defined
