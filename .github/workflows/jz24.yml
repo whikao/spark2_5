@@ -140,6 +140,13 @@ jobs:
             curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_addr64.py -o /tmp/pa.py
             python3 /tmp/pa.py
 
+            # htp/gen 是 checked-in 的 qaic 生成产物（ggml_htp.h + stub.c + skel.c）。
+            # 改了 ggml_htp.idl 的 execute_batch 签名后，这些文件不会自动重新生成：
+            # AP 侧已改成 4 参数调用，而 stub 仍是 3 参数声明，编译直接失败
+            # （jz24f: "requires 3 arguments, but 4 were provided"）。
+            # 删掉整个目录，让 build_idl 用 SDK 的 qaic 按新 IDL 重新生成。
+            rm -rf ggml/src/ggml-hexagon/htp/gen
+
             D=ggml/src/ggml-hexagon/htp/dsp-ctx.h
 
             echo "=== 校验 4: 描述符 pool_id 与 HEX_MAX_POOLS ==="
@@ -332,6 +339,21 @@ jobs:
               --preset "$BUILD_PRESET"
 
             cmake --build "$B" --parallel 4
+
+            echo "=== 校验 11: qaic stub 已按新 IDL 重新生成 ==="
+            GEN=ggml/src/ggml-hexagon/htp/gen
+            if [ ! -f "$GEN/ggml_htp.h" ]; then
+              echo "FAIL: gen 未重新生成（build_idl 未触发），需改为手改 stub/skel"; exit 1
+            fi
+            if ! grep -n "batch_offset_hi" "$GEN/ggml_htp.h"; then
+              echo "FAIL: stub 声明仍是 3 参数，IDL 改动未生效"; exit 1
+            fi
+            if ! grep -n "batch_offset_hi" "$GEN/ggml_htp_stub.c"; then
+              echo "FAIL: AP 侧 stub 未带高 32 位偏移"; exit 1
+            fi
+            if ! grep -n "batch_offset_hi" "$GEN/ggml_htp_skel.c"; then
+              echo "FAIL: DSP 侧 skel 未带高 32 位偏移"; exit 1
+            fi
 
             echo "=== 构建完成: op15 mempool/FastRPC (jz24 multipool), HTP_DEBUG=$DBG ==="
             ls -lh "$B/bin"
