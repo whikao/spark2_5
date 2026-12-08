@@ -306,6 +306,25 @@ static inline void * ggmlhexagon_pool_ptr(struct ggml_backend_hexagon_context * 
     return (char *)ctx->rpc_mempool_bases[pid] + (logical_off - (size_t)pid * stride);
 }
 
+
+// [op15-ci] multipool: true when [off, off+len) fits inside a single pool.
+// With n_pools==1 the whole logical space is one mapping, so this is a plain
+// range check against rpc_mempool_len.
+static inline bool ggmlhexagon_pool_range_ok(const struct ggml_backend_hexagon_context * ctx,
+                                             size_t off, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    if (ctx->rpc_mempool_n_pools <= 1 || ctx->rpc_mempool_stride == 0) {
+        return off + len <= ctx->rpc_mempool_len;
+    }
+    if (off + len > ctx->rpc_mempool_len) {
+        return false;
+    }
+    const size_t first = off / ctx->rpc_mempool_stride;
+    const size_t last  = (off + len - 1) / ctx->rpc_mempool_stride;
+    return first == last;
+}
 // [op15-ci] multipool: which pool does this pointer belong to? Returns -1 when
 // the pointer is not inside any pool (i.e. a heap/CPU buffer tensor).
 static inline int ggmlhexagon_pool_of_ptr(struct ggml_backend_hexagon_context * ctx,
@@ -337,7 +356,14 @@ F3_OLD = """    if (best_idx != (size_t)-1) {
         // Reuse free region
         auto & r = ctx->ion_regions[best_idx];
         buffer_ctx->buffer      = (char *)ctx->rpc_mempool + r.offset;"""
-F3_NEW = """    if (best_idx != (size_t)-1) {
+F3_NEW = """    if (best_idx != (size_t)-1 && !ggmlhexagon_pool_range_ok(ctx, ctx->ion_regions[best_idx].offset, size_aligned)) {
+        // [op15-ci] multipool: this free region straddles a pool boundary, so
+        // mapping its start would still run off that pool's mapping. Leave the
+        // region free and let the bump path (or CPU fallback) take this request.
+        best_idx = (size_t)-1;
+    }
+
+    if (best_idx != (size_t)-1) {
         // Reuse free region
         auto & r = ctx->ion_regions[best_idx];
         // [op15-ci] multipool: logical offset -> owning pool base.
@@ -345,7 +371,10 @@ F3_NEW = """    if (best_idx != (size_t)-1) {
 
 F3_OLD2 = """        if (aligned_offset + size_aligned <= data_limit) {
             buffer_ctx->buffer      = (char *)ctx->rpc_mempool + aligned_offset;"""
-F3_NEW2 = """        if (aligned_offset + size_aligned <= data_limit) {
+F3_NEW2 = """        // [op15-ci] multipool: must fit inside ONE pool, not just the logical
+        // space -- a straddling buffer would run off the pool's mapping.
+        if (aligned_offset + size_aligned <= data_limit &&
+            ggmlhexagon_pool_range_ok(ctx, aligned_offset, size_aligned)) {
             // [op15-ci] multipool: logical offset -> owning pool base.
             buffer_ctx->buffer      = (char *)ggmlhexagon_pool_ptr(ctx, aligned_offset, &buffer_ctx->pool_id);"""
 
@@ -702,6 +731,52 @@ F22_OLD = """            memmove(orig_data, (const char *)ctx->rpc_mempool + mof
 F22_NEW = """            // [op15-ci] multipool: read back from the owning pool.
             memmove(orig_data, ggmlhexagon_pool_ptr(ctx, (size_t)moff, nullptr), max_len);"""
 
+# [F23] helper: does [off, off+len) stay inside one pool? pool_ptr() only maps
+# the START offset to the right pool, so a buffer that straddles a stride
+# boundary still runs off the end of that pool's mapping (jz24d: SIGSEGV in
+# alloc_buffer's memset with 2 x 3064 MiB). Every allocation site must ask.
+# Folded into F2 because pool_of_ptr (F2's own text) does not exist in the
+# pristine source, so it cannot serve as an independent anchor.
+F23_HELPER = """
+// [op15-ci] multipool: true when [off, off+len) fits inside a single pool.
+// With n_pools==1 the whole logical space is one mapping, so this is a plain
+// range check against rpc_mempool_len.
+static inline bool ggmlhexagon_pool_range_ok(const struct ggml_backend_hexagon_context * ctx,
+                                             size_t off, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    if (ctx->rpc_mempool_n_pools <= 1 || ctx->rpc_mempool_stride == 0) {
+        return off + len <= ctx->rpc_mempool_len;
+    }
+    if (off + len > ctx->rpc_mempool_len) {
+        return false;
+    }
+    const size_t first = off / ctx->rpc_mempool_stride;
+    const size_t last  = (off + len - 1) / ctx->rpc_mempool_stride;
+    return first == last;
+}
+"""
+
+# Anchor on the pristine text: F3 rewrites this same line, so matching the
+# post-F3 form would never hit during the pre-apply check.
+
+# Anchor on the pristine text (F3B rewrites the buffer assignment below).
+
+# [F26] Phase-5 mirror allocation: same boundary guard.
+F26_OLD = """        if (aligned_offset + mirror_size > data_limit) {
+            GGMLHEXAGON_LOG_ERROR("mempool-batch: mempool full for mirror (%zu bytes)", mirror_size);"""
+F26_NEW = """        if (aligned_offset + mirror_size > data_limit ||
+            !ggmlhexagon_pool_range_ok(ctx, aligned_offset, mirror_size)) {
+            GGMLHEXAGON_LOG_ERROR("mempool-batch: mempool full for mirror (%zu bytes)", mirror_size);"""
+
+# [F27] batch descriptor allocation: same boundary guard.
+F27_OLD = """    if (batch_offset_aligned + total_desc_size > data_limit) {
+        GGMLHEXAGON_LOG_ERROR("mempool-batch: mempool full for batch desc (%zu bytes at offset %zu)","""
+F27_NEW = """    if (batch_offset_aligned + total_desc_size > data_limit ||
+        !ggmlhexagon_pool_range_ok(ctx, batch_offset_aligned, total_desc_size)) {
+        GGMLHEXAGON_LOG_ERROR("mempool-batch: mempool full for batch desc (%zu bytes at offset %zu)","""
+
 PATCHES = [
     ("dsp-ctx.h", H, H1_OLD, H1_NEW, "HEX_MAX_POOLS"),
     ("dsp-ctx.h", H, H2_OLD, H2_NEW, "descriptor pool_id"),
@@ -735,6 +810,8 @@ PATCHES = [
     ("fastrpc.cpp", F, F20_OLD, F20_NEW, "mirror write pool ptr"),
     ("fastrpc.cpp", F, F21_OLD, F21_NEW, "batch desc pool ptr"),
     ("fastrpc.cpp", F, F22_OLD, F22_NEW, "mirror copyback pool ptr"),
+    ("fastrpc.cpp", F, F26_OLD, F26_NEW, "mirror boundary guard"),
+    ("fastrpc.cpp", F, F27_OLD, F27_NEW, "batch desc boundary guard"),
 ]
 
 # Applied after the single-hit patches, with replace_all (17 identical sites).
