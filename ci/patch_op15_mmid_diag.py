@@ -1,56 +1,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-op15 MMID not_repacked diagnostics (jz24i)
+op15-ci: classify WHY a MUL_MAT_ID weight was rejected as not_repacked.
 
-Problem
--------
-ngl>=17 fails with:
+v3 -- field reads only. NO function-pointer calls at all.
 
-    [mmidprobe] MMID reject reason=not_repacked src0=q5_K ne=[1792,2048,32,1]
-    decode: Compute error. off = 0, n_batch = 512, ret = -3
+Why v3 exists
+-------------
+v2 added two indirect calls through the buffer interface:
 
-The `not_repacked` verdict comes from patch_op15_mmid_repack_guard.py:
+    src0->buffer->buft->iface.get_name(src0->buffer->buft)
+    src0->buffer->iface.get_base(src0->buffer)      <-- new in v2
 
-    if (src0->buffer && !ggml_backend_buffer_is_hexagon_repack(src0->buffer)) {
-        return reject("not_repacked", &ctx->n_mmid_reject_notrep);
-    }
+llama.cpp's weight_buft_supported() probes a buffer type by building a
+size=0 dummy buffer and calling supports_op on it:
 
-`ggml_backend_buffer_is_hexagon_repack()` only compares the buffer's buft
-pointer against `&ctx->repack_buffer_type`. It carries NO information about
-where the weight bytes actually live, so the existing log line cannot tell
-apart the three very different situations that all produce it:
+    w->buffer = ggml_backend_buft_alloc_buffer(buft, 0);
+    bool op_supported = ggml_backend_dev_supports_op(dev, op_tensor);
 
-  (a) the weight was allocated on the CPU backend (pool truly exhausted),
-  (b) the weight landed in the plain hexagon buft instead of the repack buft
-      (so set_tensor never repacked it and the bytes are still RAW ggml),
-  (c) the weight IS in the repack buft but its data pointer sits outside every
-      registered pool (set_tensor then took the `memcpy` branch -- RAW layout
-      handed to tiled HMX kernels).
+so the diagnostic runs on that probe buffer during "Loading model...". A
+size=0 allocation can take a different branch in
+ggml_backend_hexagon_buffer_type_alloc_buffer (nullptr return, or the
+"fall back to CPU buffer" path), and the resulting buffer's interface is
+not guaranteed to be populated the same way as a real allocation. Jumping
+through a null slot there is a SIGSEGV with fault addr 0x0 -- which is
+exactly what the jz24j field build produced at ngl16 AND ngl17, with a
+backtrace that never reached libggml-hexagon.so.
 
-Only (a) is the graceful-degradation case the guard was written for. (b) and
-(c) are bugs: the tensor is routed to CPU or left RAW, and the graph fails.
+v3 therefore touches only plain struct fields (buft pointer, buffer
+pointer, buffer->size, tensor->data, tensor->ne) and prints the buft
+*address* instead of calling get_name(). The buft address is enough to
+tell the plain hexagon buft from the repack buft, because
+ggml_backend_buffer_is_hexagon_repack() itself compares buft pointers.
 
-Why LOG_VERBOSE and not LOG_WARN
---------------------------------
-v1 of this patch emitted through GGMLHEXAGON_LOG_WARN. That was useless in
-practice: ggmlhexagon_log_internal() begins with
-
-    if (0 == g_hexagon_appcfg.dump_debug_info) {
-        return;
-    }
-
-so with the shipped cfg (dump_debug_info = 0) every single diagnostic line --
-including [mmidprobe] and [mmiddiag] -- was silently discarded. Field runs
-produced `notrep_rej=96` in the mmid route summary yet zero diagnostic detail.
-
-GGMLHEXAGON_LOG_VERBOSE goes through ggmlhexagon_log_always_internal(), which
-bypasses that gate and writes to BOTH the terminal and adb logcat. That is why
-ggmlhexagon_dump_perf_stats() output is visible with dump_debug_info = 0.
-Switching this diagnostic to the always channel makes it observable without
-touching the cfg, so dump_debug_info can stay at 0.
-
-Output is capped at 256 lines so a pathological model cannot flood the log.
+Everything else is unchanged from v2: the diagnostic stays on the ALWAYS
+channel (GGMLHEXAGON_LOG_VERBOSE) so cfg dump_debug_info = 0 cannot
+swallow it, and output is capped at 256 lines.
 
 It changes no control flow: the same reject() is still returned.
 """
@@ -59,7 +44,7 @@ import io
 import os
 import sys
 
-MARK = "op15-ci-mmid-diag-v2"
+MARK = "op15-ci-mmid-diag-v3"
 
 F = "ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp"
 
@@ -74,6 +59,15 @@ D1_OLD = """            if (src0->buffer && !ggml_backend_buffer_is_hexagon_repa
 
 D1_NEW = """            if (src0->buffer && !ggml_backend_buffer_is_hexagon_repack(src0->buffer)) {
                 /* [%s] classify WHY this weight is not in the repack buft.
+                 *
+                 * SAFETY: this block performs FIELD READS ONLY. It must never
+                 * call through buffer->iface or buft->iface. llama.cpp's
+                 * weight_buft_supported() probes a buft by allocating a
+                 * size=0 dummy buffer and calling supports_op on it, so this
+                 * runs during "Loading model..." on a probe buffer whose
+                 * interface is not guaranteed to be populated. v2 called
+                 * iface.get_base()/iface.get_name() here and crashed the
+                 * jz24j build with SIGSEGV fault addr 0x0 at ngl16 and ngl17.
                  *
                  * Emitted on the ALWAYS channel (GGMLHEXAGON_LOG_VERBOSE) on
                  * purpose: the gated channel returns immediately when cfg
@@ -91,6 +85,11 @@ D1_NEW = """            if (src0->buffer && !ggml_backend_buffer_is_hexagon_repa
                  *                to the plain hexagon buft and set_tensor
                  *                never repacked it.
                  *
+                 * buft=%%p is the buft ADDRESS, not its name: the address is
+                 * what ggml_backend_buffer_is_hexagon_repack() compares, so it
+                 * is sufficient to tell the plain buft from the repack buft
+                 * without dereferencing the interface.
+                 *
                  * Only the buft-pointer comparison is declared above this
                  * validator, so the pool test is inlined here against
                  * rpc_mempool (pool 0) plus, when multipool is active, every
@@ -99,10 +98,9 @@ D1_NEW = """            if (src0->buffer && !ggml_backend_buffer_is_hexagon_repa
                     static uint64_t s_mmid_diag_lines = 0;
                     if (s_mmid_diag_lines < 256) {
                         s_mmid_diag_lines++;
-                        const char * buft_name = src0->buffer->buft
-                            ? src0->buffer->buft->iface.get_name(src0->buffer->buft)
-                            : "(null buft)";
-                        const void * dp = (const void *)src0->data;
+                        const void * buft_p = (const void *)src0->buffer->buft;
+                        const void * buf_p  = (const void *)src0->buffer;
+                        const void * dp     = (const void *)src0->data;
                         int      pool_id = -1;
                         size_t   pool_off = 0;
                         {
@@ -124,18 +122,18 @@ D1_NEW = """            if (src0->buffer && !ggml_backend_buffer_is_hexagon_repa
                             }
                         }
                         GGMLHEXAGON_LOG_VERBOSE(
-                            "[mmiddiag] not_repacked name=%%s buft=%%s data=%%p "
+                            "[mmiddiag] not_repacked name=%%s buft=%%p data=%%p "
                             "pool_id=%%d pool_off=%%zu n_pools=%%u pool_len=%%zu stride=%%zu "
-                            "nbytes=%%zu ne=[%%d,%%d,%%d,%%d] buf_base=%%p buf_size=%%zu",
+                            "nbytes=%%zu ne=[%%d,%%d,%%d,%%d] buf=%%p buf_size=%%zu",
                             src0->name ? src0->name : "(unnamed)",
-                            buft_name, dp, pool_id, pool_off,
+                            buft_p, dp, pool_id, pool_off,
                             (unsigned)ctx->rpc_mempool_n_pools,
                             (size_t)ctx->rpc_mempool_len,
                             (size_t)ctx->rpc_mempool_stride,
                             (size_t)ggml_nbytes(src0),
                             (int)src0->ne[0], (int)src0->ne[1],
                             (int)src0->ne[2], (int)src0->ne[3],
-                            src0->buffer->iface.get_base(src0->buffer),
+                            buf_p,
                             (size_t)src0->buffer->size);
                     }
                 }
@@ -171,10 +169,14 @@ def check():
         print("FAIL: 找到 %s 标记但诊断代码不完整（部分还原？）" % MARK)
         return False
 
-    # v1 marker present means the anchor is gone; a fresh checkout is required.
-    if "op15-ci-mmid-diag" in src and D1_OLD not in src:
-        print("FAIL: 检测到 v1 诊断已应用，锚点已消失（需在干净 checkout 上重新应用）")
-        return False
+    # An older diagnostic (v1/v2) means the anchor is gone; a fresh checkout
+    # is required. v2 in particular must not be left in place: it crashes on
+    # the size=0 probe buffer.
+    for old_mark in ("op15-ci-mmid-diag-v2", "op15-ci-mmid-diag"):
+        if old_mark in src and D1_OLD not in src:
+            print("FAIL: 检测到旧版诊断 %s 已应用，锚点已消失" % old_mark)
+            print("      v2 会在 size=0 探测 buffer 上崩，必须在干净 checkout 上重新应用")
+            return False
 
     # sanity: the guard must be present first
     if D1_OLD not in src:
@@ -226,6 +228,15 @@ def apply():
                 "ggmlhexagon_pool_of_ptr("):
         if bad in code_only:
             print("FAIL: 诊断代码调用了 validator 之后才定义的函数: %s" % bad)
+            return False
+
+    # v3 core invariant: no indirect calls through the buffer/buft interface.
+    # This is what crashed v2 on the size=0 probe buffer.
+    for bad in ("iface.get_base(", "iface.get_name(", "iface.set_tensor(",
+                "iface.get_tensor(", "iface.free_buffer(", "iface.init_tensor("):
+        if bad in code_only:
+            print("FAIL: 诊断代码通过 interface 做间接调用: %s" % bad)
+            print("      这会在 size=0 探测 buffer 上 SIGSEGV（v2 的问题）")
             return False
 
     # guard itself must be untouched
