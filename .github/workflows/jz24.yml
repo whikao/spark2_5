@@ -214,18 +214,25 @@ jobs:
             sed -i -E "/GGMLHEXAGON_LOG_ALWAYS.*\[ALLOC\]/ s/GGMLHEXAGON_LOG_ALWAYS/GGMLHEXAGON_LOG_VERBOSE/" "$F"
 
             echo "=== 校验 10: multipool 关键日志未被降级 ==="
-            for pat in 'multipool: %u pool(s)' 'multipool: pool %d registered' \
-                       'multipool: pool %d alloc' 'registered mempool base' \
-                       'mempool layout: total'; do
-              line=$(grep -nF "$pat" "$F" | head -1 | cut -d: -f1)
+            # 注意：整段脚本包在 bash -lc '...' 的单引号里，
+            # 这里不能出现裸单引号（会提前闭合外层引号），也不能用 heredoc
+            # （heredoc 正文会破坏 YAML block scalar 的缩进）。
+            # 所以逐条硬编码，全部用双引号。
+            chk_log() {
+              line=$(grep -nF "$1" "$F" | head -1 | cut -d: -f1)
               if [ -z "$line" ]; then
-                echo "FAIL: 缺少日志 '$pat'"; exit 1
+                echo "FAIL: 缺少日志 [$1]"; exit 1
               fi
               if sed -n "${line}p" "$F" | grep -q "GGMLHEXAGON_LOG_VERBOSE"; then
-                echo "FAIL: 日志 '$pat' 被降级为 VERBOSE"; exit 1
+                echo "FAIL: 日志 [$1] 被降级为 VERBOSE (line $line)"; exit 1
               fi
-              echo "  [ok] $pat (line $line)"
-            done
+              echo "  [ok] $1 (line $line)"
+            }
+            chk_log "multipool: %u pool(s)"
+            chk_log "multipool: pool %d registered"
+            chk_log "multipool: pool %d alloc"
+            chk_log "registered mempool base"
+            chk_log "mempool layout: total"
 
             if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
               cp -fv docs/backend/snapdragon/CMakeUserPresets.json .
