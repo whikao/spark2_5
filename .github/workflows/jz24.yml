@@ -160,8 +160,23 @@ jobs:
             if ! grep -n "multipool: pool %d registered" "$F"; then
               echo "FAIL: 多池注册日志缺失"; exit 1
             fi
+            if ! grep -nF "multipool: %u pool(s)" "$F"; then
+              echo "FAIL: 多池汇总日志缺失（多池是否生效的唯一运行时证据）"; exit 1
+            fi
             if ! grep -n "GGML_HEXAGON_MEMPOOL_POOLS" "$F"; then
               echo "FAIL: POOLS env 未接入"; exit 1
+            fi
+            echo "=== 校验 7b: multipool 块必须无条件执行（汇总日志在 for 循环外）==="
+            sum_line=$(grep -nF "multipool: %u pool(s)" "$F" | head -1 | cut -d: -f1)
+            lay_line=$(grep -nF "mempool layout: total" "$F" | head -1 | cut -d: -f1)
+            echo "汇总日志行=$sum_line  layout 行=$lay_line"
+            if [ -n "$sum_line" ] && [ -n "$lay_line" ]; then
+              if [ "$sum_line" -ge "$lay_line" ]; then
+                echo "FAIL: 汇总日志应位于 mempool layout 之前"; exit 1
+              fi
+              gap=$((lay_line - sum_line))
+              echo "汇总->layout 间隔: $gap 行"
+              [ "$gap" -le 12 ] || { echo "FAIL: 间隔过大($gap)，汇总日志可能被包进条件块"; exit 1; }
             fi
             echo "=== 校验 8: 旧单池范围判断已全部清除（关键回归点）==="
             n_old=$(grep -c "dp >= base && dp < end" "$F" || true)
@@ -192,7 +207,25 @@ jobs:
             grep -n "hexagon_validate_mul_mat_id" "$F" || echo "WARN: 未找到专用 validator"
 
             # --- patch: 打开内存分配类日志 ---
-            sed -i -E "/GGMLHEXAGON_LOG_ALWAYS.*(ALLOC|mempool|mirror|registered|region|layout)/ s/GGMLHEXAGON_LOG_ALWAYS/GGMLHEXAGON_LOG_VERBOSE/" "$F"
+            # 只降级带 [ALLOC] 标记的行。原先的正则会连带命中
+            # "registered mempool base" / "multipool: pool %d registered" /
+            # "mempool layout" 这些关键诊断日志，把它们埋进 VERBOSE，
+            # 导致多池是否真的生效在运行时看不出来。
+            sed -i -E "/GGMLHEXAGON_LOG_ALWAYS.*\[ALLOC\]/ s/GGMLHEXAGON_LOG_ALWAYS/GGMLHEXAGON_LOG_VERBOSE/" "$F"
+
+            echo "=== 校验 10: multipool 关键日志未被降级 ==="
+            for pat in 'multipool: %u pool(s)' 'multipool: pool %d registered' \
+                       'multipool: pool %d alloc' 'registered mempool base' \
+                       'mempool layout: total'; do
+              line=$(grep -nF "$pat" "$F" | head -1 | cut -d: -f1)
+              if [ -z "$line" ]; then
+                echo "FAIL: 缺少日志 '$pat'"; exit 1
+              fi
+              if sed -n "${line}p" "$F" | grep -q "GGMLHEXAGON_LOG_VERBOSE"; then
+                echo "FAIL: 日志 '$pat' 被降级为 VERBOSE"; exit 1
+              fi
+              echo "  [ok] $pat (line $line)"
+            done
 
             if [ -f docs/backend/snapdragon/CMakeUserPresets.json ]; then
               cp -fv docs/backend/snapdragon/CMakeUserPresets.json .
