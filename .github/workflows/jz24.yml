@@ -140,12 +140,18 @@ jobs:
             curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_addr64.py -o /tmp/pa.py
             python3 /tmp/pa.py
 
-            # htp/gen 是 checked-in 的 qaic 生成产物（ggml_htp.h + stub.c + skel.c）。
-            # 改了 ggml_htp.idl 的 execute_batch 签名后，这些文件不会自动重新生成：
-            # AP 侧已改成 4 参数调用，而 stub 仍是 3 参数声明，编译直接失败
-            # （jz24f: "requires 3 arguments, but 4 were provided"）。
-            # 删掉整个目录，让 build_idl 用 SDK 的 qaic 按新 IDL 重新生成。
-            rm -rf ggml/src/ggml-hexagon/htp/gen
+            # htp/gen 是 checked-in 的 qaic 生成产物（ggml_htp.h + stub.c + skel.c），
+            # 而且它就是实际参与编译的那一份：
+            #   AP  : fastrpc.cpp:106 `#include "ggml_htp.h"` 经 htp include 目录命中 gen/
+            #   DSP : 首次失败报错路径就是 htp/gen/ggml_htp.h:268
+            # 改了 IDL 的 execute_batch 签名后这些文件不会自动重新生成，AP 侧已改成
+            # 4 参数调用而 stub 仍是 3 参数声明，编译直接失败。
+            #
+            # 不要 rm -rf gen：build_idl 的输出目录是 ${CMAKE_CURRENT_BINARY_DIR}，
+            # 删掉源码 gen 只会让校验找不到文件（jz24g 就是这样失败的）。
+            # 改为按 register_rpcmem(ion_fd, size_lo, size_hi) 的现成形状手改 gen。
+            curl -fsSL https://raw.githubusercontent.com/whikao/spark2_5/main/ci/patch_op15_gen_addr64.py -o /tmp/pg.py
+            python3 /tmp/pg.py
 
             D=ggml/src/ggml-hexagon/htp/dsp-ctx.h
 
@@ -340,20 +346,28 @@ jobs:
 
             cmake --build "$B" --parallel 4
 
-            echo "=== 校验 11: qaic stub 已按新 IDL 重新生成 ==="
+            echo "=== 校验 11: gen 已按 3 参数 execute_batch 手改到位 ==="
             GEN=ggml/src/ggml-hexagon/htp/gen
             if [ ! -f "$GEN/ggml_htp.h" ]; then
-              echo "FAIL: gen 未重新生成（build_idl 未触发），需改为手改 stub/skel"; exit 1
+              echo "FAIL: gen 目录不存在（不要 rm -rf，它参与编译）"; exit 1
             fi
-            if ! grep -n "batch_offset_hi" "$GEN/ggml_htp.h"; then
-              echo "FAIL: stub 声明仍是 3 参数，IDL 改动未生效"; exit 1
+            if ! grep -q "batch_offset_lo, uint32 batch_offset_hi, uint32 batch_size" "$GEN/ggml_htp.h"; then
+              echo "FAIL: 头文件声明仍是 2 参数"; exit 1
             fi
-            if ! grep -n "batch_offset_hi" "$GEN/ggml_htp_stub.c"; then
-              echo "FAIL: AP 侧 stub 未带高 32 位偏移"; exit 1
+            if ! grep -q "_stub_method_1(_handle, _mid, (uint32_t\*)&batch_offset_lo" "$GEN/ggml_htp_stub.c"; then
+              echo "FAIL: AP 侧 stub 未按 3 in-param 打包"; exit 1
             fi
-            if ! grep -n "batch_offset_hi" "$GEN/ggml_htp_skel.c"; then
-              echo "FAIL: DSP 侧 skel 未带高 32 位偏移"; exit 1
+            if ! grep -q "_skel_method_1(__QAIC_IMPL(ggml_htp_execute_batch)" "$GEN/ggml_htp_skel.c"; then
+              echo "FAIL: DSP 侧 skel 未按 3 in-param 解包"; exit 1
             fi
+            # AP 打包 12 字节、DSP 解包 8 字节会是静默截断，不是编译错误，必须显式拦
+            if grep -q "0x8,0x0,2,2,(&(parameterArrays\[0\])),0x4,0x0}};" "$GEN/ggml_htp_stub.c"; then
+              echo "FAIL: stub methods[] 仍是 2 参数条目（primIn 8 字节）"; exit 1
+            fi
+            if grep -q "0x8,0x0,2,2,(&(parameterArrays\[0\])),0x4,0x0}};" "$GEN/ggml_htp_skel.c"; then
+              echo "FAIL: skel methods[] 仍是 2 参数条目（primIn 8 字节）"; exit 1
+            fi
+            echo "  [ok] gen 三件套均为 3 参数 execute_batch"
 
             echo "=== 构建完成: op15 mempool/FastRPC (jz24 multipool), HTP_DEBUG=$DBG ==="
             ls -lh "$B/bin"
