@@ -415,12 +415,14 @@ jobs:
               echo "FAIL: 诊断日志缺少 pool_id/pool_off 字段"; exit 1
             fi
             # 诊断块不得调用 validator 之后才定义的函数，否则编译失败
-            if sed -n '/mmiddiag\] not_repacked/,/reject("not_repacked"/p' "$FR" | grep -qE "ggml_backend_buft_is_hexagon\(|ggmlhexagon_pool_of_ptr\("; then
+            # 注意：整段脚本包在 bash -lc '...' 里，此处不可出现单引号（会闭合外层引号），
+            # sed 的范围结束符也改用不含双引号的 /return reject/。
+            if sed -n "/mmiddiag\] not_repacked/,/return reject/p" "$FR" | grep -qE "ggml_backend_buft_is_hexagon\(|ggmlhexagon_pool_of_ptr\("; then
               echo "FAIL: 诊断块调用了 validator 之后才定义的函数（编译会失败）"; exit 1
             fi
-            if [ "$(grep -c 'return reject("not_repacked"' "$FR")" -ne 1 ]; then
-              echo "FAIL: guard 的 not_repacked 拒绝点数量异常（应恰好 1 处）"; exit 1
-            fi
+            n_rj=$(grep -c "reject(\"not_repacked\"" "$FR" || true)
+            echo "not_repacked 拒绝点: $n_rj（应为 1）"
+            [ "$n_rj" -eq 1 ] || { echo "FAIL: guard 的 not_repacked 拒绝点数量异常（应恰好 1 处，实际 $n_rj）"; exit 1; }
             echo "  [ok] not_repacked 诊断就位，guard 未被破坏"
 
             echo "=== 构建完成: op15 mempool/FastRPC (jz24 multipool), HTP_DEBUG=$DBG ==="
