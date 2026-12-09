@@ -1,0 +1,23 @@
+diff --git a/src/ggml-hexagon/htp-kparams.cpp b/src/ggml-hexagon/htp-kparams.cpp
+index 6d365b8..c93d74b 100644
+--- a/src/ggml-hexagon/htp-kparams.cpp
++++ b/src/ggml-hexagon/htp-kparams.cpp
+@@ -3066,8 +3066,18 @@ static bool htp_kparams_solve_cpy(
+         if (htp_kparams_solve_cpy_transpose(sess, src0, dst, src_type_size, kparams)) {
+             return true;
+         }
+ 
++        // Permuted views (dims >= 2 swapped, eg ne=50:64:480:30 with nb=4:200:384000:12800)
++        // are not handled by the row-based SAMESHAPE_SAMETYPE / RESHAPE kernels: they walk
++        // rows assuming packed strides and silently copy the wrong elements, which shows up
++        // as garbage transcripts on models that feed such views (Qwen3-ASR audio tower).
++        // Refuse them here -- after the transpose path, which does handle permutes -- so the
++        // scheduler falls back to CPU instead of computing on corrupt data.
++        if (ggml_is_permuted(src0) || ggml_is_permuted(dst)) {
++            return false;
++        }
++
+         if (sameshape) {
+             kparams->kernel_type = HTP_COPY_KERNEL_SAMESHAPE_SAMETYPE;
+             kparams->total_rows  = (uint32_t) (src0->ne[1] * src0->ne[2] * src0->ne[3]);
+             return true;
