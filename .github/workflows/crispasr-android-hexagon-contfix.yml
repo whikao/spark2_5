@@ -45,13 +45,19 @@ jobs:
       - name: Apply Hexagon CONT-permuted guard
         run: |
           set -euo pipefail
-          PATCH="$GITHUB_WORKSPACE/patches/hexagon-cpy-reject-permuted.patch"
-          test -f "$PATCH"
+          # 注意：本 job checkout 的是 CrispStrobe/CrispASR（工作区是它的树），
+          # 补丁文件在 spark2_5 仓库里，所以从本仓库 raw 拉下来。
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/hexagon-cpy-reject-permuted.patch"
+          PATCH=/tmp/hexagon-cpy-reject-permuted.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
           git -C ggml apply --verbose "$PATCH"
           git -C ggml diff --stat
           grep -q 'ggml_is_permuted(src0) || ggml_is_permuted(dst)' \
             ggml/src/ggml-hexagon/htp-kparams.cpp
-          echo "patch applied: $(git -C ggml rev-parse --short HEAD)+contfix"
+          echo "patch applied on ggml $(git -C ggml rev-parse --short HEAD)"
 
       - name: Record upstream commits
         run: |
