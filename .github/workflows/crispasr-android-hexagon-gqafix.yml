@@ -1,0 +1,227 @@
+# 为 Android ARM64 构建 CrispASR（含 ggml-hexagon），在 dcache 行粒度修复之上
+# 再加一个 GQA 性能补丁。
+#
+# 补丁 1（ggml 子模块）— dcache 行粒度，已在设备上验证：
+#   Qwen3-ASR 在 SM8850 / HTP v81 上默认参数输出乱码且每次 md5 不同（非确定性、
+#   静默数据损坏，dsp-rsp 计数 0）。hex_l2flush() 用 HEX_L2_LINE_SIZE(=128) 步进，
+#   但一次 Q6_dccleaninva_A 实际只维护 64 字节 -> 漏掉中间 64 字节的 dirty line；
+#   buffer 被 DMA 复用后旧 line 回写覆盖 DMA 新数据。改成 64 步进 + syncht 后，
+#   三次 md5 完全一致、文本正确，OPBATCH=2048/512/2 全部同字节（OPBATCH 从来不是
+#   变量）。与上游 llama.cpp PR #29977 修复后的实现一致。
+#
+# 补丁 2（CrispASR 本体）— GQA 头扩展，预期收益 ~2s / 18s：
+#   实测 profile（PROFILE=1/3）：DSP 忙 16.58s、batch 间空隙仅 0.83s（利用率 ~95%），
+#   mhz 1593-1651 正常，所以瓶颈是 DSP 干的活，不是调度也不是降频。算子分布里
+#   REPEAT 7224 次 = 1.65s、CONT 18269 次 = 0.92s。7224 = 129 token x 28 层 x 2，
+#   形状全是 kv_v_N (view)(cont)(reshaped) 128:Lk:1:8 -> 128:Lk:2:8 f16，
+#   即 src/core/attention.h 的 GQA_MANUAL_CONT：每层每 token 把整段 KV 历史
+#   repeat + cont 一遍，不产生任何计算结果，且随 Lk 二次增长。
+#   改成 GQA_NATIVE 后 K/V 以 n_kv 头直接喂给 ggml_flash_attn_ext，由它内部按
+#   G = n_q/n_kv 分组；ggml-hexagon 的 flash-attn solver 原生支持
+#   （kparams->G，HVX 走 broadcast_rk2/rv2，HMX 走 div_G；32 % G == 0 保持
+#   tile 路径可用）。HTP 不认领时 CPU flash_attn_ext 同样支持 GQA，正确性不依赖 HTP。
+#   默认 GQA_NATIVE；CRISPASR_QWEN3_ASR_GQA_MODE=manual_cont 可在设备上回退对照。
+#
+# 与原 crispasr-android-hexagon.yml 及 dcachefix 完全独立：产物名、artifact、
+# release tag 都不同，不覆盖任何旧包。
+
+name: Build CrispASR Android + Hexagon (dcache line64 + GQA native)
+
+on:
+  workflow_dispatch:
+    inputs:
+      crispasr_ref:
+        description: "CrispASR commit / branch / tag（默认 pin 到已验证的 b00737b6）"
+        required: false
+        default: "b00737b6c43b1fae03f6b71915219cd6f9fdee08"
+      dump_on_fail:
+        description: "失败时打印构建日志（1=开）"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: crispasr-android-hexagon-gqafix.tar.gz
+  RELEASE_TAG: crispasr-android-hexagon-gqafix
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout CrispASR (with ggml submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: CrispStrobe/CrispASR
+          ref: ${{ inputs.crispasr_ref || 'b00737b6c43b1fae03f6b71915219cd6f9fdee08' }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Apply Hexagon dcache line-granularity fix
+        run: |
+          set -euo pipefail
+          # 本 job checkout 的是 CrispStrobe/CrispASR（工作区是它的树），
+          # 补丁文件在 spark2_5 仓库里，所以从本仓库 raw 拉下来。
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/hexagon-dcache-line64.patch"
+          PATCH=/tmp/hexagon-dcache-line64.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -8 "$PATCH"
+          git -C ggml apply --verbose "$PATCH"
+          git -C ggml diff --stat
+          grep -q 'const uint32_t line = 64;' ggml/src/ggml-hexagon/htp/hex-utils.h
+          ! grep -q 'i += HEX_L2_LINE_SIZE' ggml/src/ggml-hexagon/htp/hex-utils.h
+          echo "patch applied on ggml $(git -C ggml rev-parse --short HEAD)"
+
+      - name: Apply Qwen3-ASR GQA_NATIVE patch
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/qwen3-asr-gqa-native.patch"
+          PATCH=/tmp/qwen3-asr-gqa-native.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          # 断言：默认必须是 GQA_NATIVE，且旧的硬编码必须消失
+          grep -q 'return core_attn::GQA_NATIVE;' src/qwen3_asr.cpp
+          grep -q 'CRISPASR_QWEN3_ASR_GQA_MODE' src/qwen3_asr.cpp
+          ! grep -q 'gqa_mode\*/ core_attn::GQA_MANUAL_CONT,' src/qwen3_asr.cpp
+          echo "gqa patch applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Record upstream commits
+        run: |
+          echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "GGML_SHA=$(git -C ggml rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='crispasr %h %s'
+          git -C ggml log -1 --format='ggml %h %s'
+
+      - name: Build (Snapdragon toolchain image)
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -e CRISPASR_SHA="${{ env.CRISPASR_SHA }}" \
+            -e GGML_SHA="${{ env.GGML_SHA }}" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+              set -euo pipefail
+              cd /workspace
+
+              echo "=== toolchain env ==="
+              echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+              echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+              echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+
+              rm -rf build-android pkg
+
+              echo "=== configure ==="
+              cmake -S . -B build-android -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=arm64-v8a \
+                -DANDROID_PLATFORM=android-28 \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+                -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+                -DGGML_HEXAGON=ON \
+                -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+                -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+                -DPREBUILT_LIB_DIR="toolv21_v81" \
+                -DGGML_NATIVE=OFF \
+                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2+sme2" \
+                -DGGML_OPENMP=ON \
+                -DCRISPASR_BUILD_TESTS=OFF \
+                -DCRISPASR_BUILD_SERVER=OFF \
+                -DCRISPASR_CURL=OFF \
+              || { echo "=== configure FAILED ==="; exit 4; }
+
+              echo "=== build: crispasr ==="
+              cmake --build build-android --target crispasr -j"$(nproc)" || { echo "=== build FAILED ==="; exit 5; }
+
+              echo "=== build HTP skels ==="
+              cmake --build build-android --target htp-v73 htp-v75 htp-v79 htp-v81 -j"$(nproc)" \
+                || echo "!!! skel 构建失败（继续看产物）"
+
+              echo "=== collect ==="
+              mkdir -p pkg/bin pkg/lib
+              cp build-android/bin/crispasr pkg/bin/ 2>/dev/null || find build-android -name crispasr -type f -exec cp {} pkg/bin/ \;
+              # 带上构建目录里所有共享库（libggml.so / libggml-base.so / libggml-cpu.so /
+              # libcrispasr.so / libggml-htp-v*.so / libc++_shared.so 都在这里）
+              find build-android -name "*.so" -type f -exec cp -n {} pkg/lib/ \; 2>/dev/null || true
+              # crispasr 主程序自身用了 OpenMP（不受 GGML_OPENMP 控制），需要 NDK 的 libomp.so
+              OMPLIB=$(find "$ANDROID_NDK_ROOT" -path "*/linux/aarch64/libomp.so" -type f 2>/dev/null | head -1)
+              echo "libomp: ${OMPLIB:-（未找到）}"
+              [ -n "$OMPLIB" ] && cp "$OMPLIB" pkg/lib/ || true
+
+              STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name "llvm-strip" -type f 2>/dev/null | head -1)
+              [ -z "$STRIP" ] && STRIP=$(command -v strip || true)
+              [ -n "$STRIP" ] && { "$STRIP" --strip-unneeded pkg/bin/crispasr 2>/dev/null || true; }
+
+              echo "htp 符号命中: $(strings pkg/bin/crispasr 2>/dev/null | grep -ciE "htp_iface|ggml-hex|htp-drv")"
+              echo "skel 数量: $(ls pkg/lib/libggml-htp-v*.so 2>/dev/null | wc -l)"
+              ls -lh pkg/bin pkg/lib
+
+              {
+                printf "crispasr commit: %s (+ gqa native patch)\\n" "$CRISPASR_SHA"
+                printf "ggml commit:     %s (+ dcache line64 patch)\\n" "$GGML_SHA"
+                printf "GGML_HEXAGON:    ON\\n"
+                printf "patch 1:         hex_l2flush 步进 128 -> 64 + syncht (ggml htp/hex-utils.h)\\n"
+                printf "patch 2:         qwen3_asr gqa_mode GQA_MANUAL_CONT -> GQA_NATIVE (src/qwen3_asr.cpp)\\n"
+                printf "\\n验证 A（正确性，不加任何 GGML_HEXAGON_* / CRISPASR_* 环境变量）:\\n"
+                printf "  cd lib && for i in 1 2 3; do LD_LIBRARY_PATH=\\$PWD:/vendor/lib64:/vendor/lib ADSP_LIBRARY_PATH=\\$PWD \\\\\\n"
+                printf "    ../bin/crispasr --backend qwen3 -m /sdcard/gguf/qwen3-asr-1.7b-q8_0.gguf \\\\\\n"
+                printf "    -f /sdcard/30s.wav -t 5 -l en > /sdcard/gqa_\\$i.txt 2>/dev/null; done; md5sum /sdcard/gqa_*.txt\\n"
+                printf "  判据：三次 md5 自洽 + 文本正确。md5 可以不等于 db1f6106（数值路径变了，预期）\\n"
+                printf "\\n验证 B（收益，同一条命令加 CRISPASR_QWEN3_ASR_GQA_MODE 交错跑三次）:\\n"
+                printf "  CRISPASR_QWEN3_ASR_GQA_MODE=manual_cont 即旧图，应比默认慢 ~2s\\n"
+                printf "  GGML_HEXAGON_PROFILE=3 看 REPEAT 应从 7224 降到 0\\n"
+              } > pkg/BUILD_INFO.txt
+            '
+
+      - name: Dump build diagnostics on failure
+        if: failure() && inputs.dump_on_fail == '1'
+        run: |
+          find build-android -maxdepth 2 -name "*.log" -exec sh -c 'echo "--- $1 ---"; tail -40 "$1"' _ {} \; 2>/dev/null | head -150 || true
+          tail -60 build-android/CMakeFiles/CMakeError.log 2>/dev/null || true
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          tar -czf "$PACKAGE_FILE" -C pkg .
+          ls -lh "$PACKAGE_FILE"
+          sha256sum "$PACKAGE_FILE" | tee "$PACKAGE_FILE.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-android-hexagon-gqafix
+          path: |
+            ${{ env.PACKAGE_FILE }}
+            ${{ env.PACKAGE_FILE }}.sha256
+          if-no-files-found: error
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          printf '%s\n' \
+            "CrispASR for Android arm64 with ggml-hexagon + dcache line64 fix + Qwen3-ASR GQA_NATIVE." \
+            "" \
+            "crispasr @ $CRISPASR_SHA (+ gqa patch), ggml @ $GGML_SHA (+ dcache patch)" \
+            "fix 1: hex_l2flush 步进 128 -> 64 + syncht，修掉 DMA 写者 / HVX 读者之间的陈旧 cache line" \
+            "fix 2: qwen3_asr gqa_mode GQA_MANUAL_CONT -> GQA_NATIVE，去掉每层每 token 对整段 KV 历史的 repeat+cont" \
+            "Test: qwen3-ASR 不加任何环境变量也应转写正确且三次 md5 自洽；REPEAT 应从 7224 降到 0。" \
+            "run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$notes"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "CrispASR Android + Hexagon (dcache line64 + GQA native)" --notes-file "$notes" --prerelease
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "CrispASR Android + Hexagon (dcache line64 + GQA native)" --notes-file "$notes" --prerelease
+          fi
+          gh release upload "$RELEASE_TAG" "$PACKAGE_FILE" "$PACKAGE_FILE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
