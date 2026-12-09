@@ -1,0 +1,48 @@
+diff --git a/src/qwen3_asr.cpp b/src/qwen3_asr.cpp
+index 7e1f8eda..661d63f1 100644
+--- a/src/qwen3_asr.cpp
++++ b/src/qwen3_asr.cpp
+@@ -1293,6 +1293,34 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_p
+ 
+     ggml_tensor* cur = embeds;
+ 
++    // GQA mode. GQA_MANUAL_CONT (the previous value) expands the n_kv KV heads
++    // into n_q query heads with ggml_repeat_4d + ggml_cont over the WHOLE K/V
++    // history, once per layer per decoded token. That is pure data movement: for
++    // a 129-token / 28-layer decode it was 7224 REPEAT ops (1.65 s of HTP time)
++    // plus the matching CONT ops, i.e. ~2 s of the ~17 s DSP budget, and it
++    // grows as O(Lk) per token.
++    //
++    // GQA_NATIVE hands the n_kv-head K/V straight to ggml_flash_attn_ext, which
++    // does the head grouping internally (it takes the GQA factor G = n_q/n_kv).
++    // ggml-hexagon's flash-attn solver already handles that natively:
++    // htp_kparams_solve_flash_attn reads n_kv_heads from k->ne[2] and sets
++    // kparams->G; the HVX kernel indexes K/V via broadcast_rk2/broadcast_rv2 and
++    // the HMX kernel via div_G. 32 % G == 0 keeps the HMX tile path eligible
++    // exactly as it was with G == 1. If the op is ever not claimed, CPU
++    // flash_attn_ext handles GQA too, so correctness does not depend on HTP.
++    //
++    // Default is GQA_NATIVE; CRISPASR_QWEN3_ASR_GQA_MODE restores the old graph
++    // without a rebuild (manual_cont / manual_nocont / broadcast).
++    static const core_attn::GqaMode s_gqa_mode = []() {
++        const char* e = crispasr_env::get("CRISPASR_QWEN3_ASR_GQA_MODE");
++        if (e && *e) {
++            if (std::strcmp(e, "manual_cont") == 0)   return core_attn::GQA_MANUAL_CONT;
++            if (std::strcmp(e, "manual_nocont") == 0) return core_attn::GQA_MANUAL_NOCONT;
++            if (std::strcmp(e, "broadcast") == 0)     return core_attn::GQA_BROADCAST;
++        }
++        return core_attn::GQA_NATIVE;
++    }();
++
+     const core_attn::KvSelfAttnParams kvp = {
+         /*n_heads*/ n_q,
+         /*n_kv_heads*/ n_kv,
+@@ -1304,7 +1332,7 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_p
+         /*rope_beta_slow*/ 1.0f,
+         /*attn_scale*/ attn_scale,
+         /*qk_norm_eps*/ eps,
+-        /*gqa_mode*/ core_attn::GQA_MANUAL_CONT,
++        /*gqa_mode*/ s_gqa_mode,
+     };
+ 
+     for (uint32_t il = 0; il < hp.llm_n_layers; il++) {
