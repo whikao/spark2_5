@@ -22,6 +22,14 @@
 #   tile 路径可用）。HTP 不认领时 CPU flash_attn_ext 同样支持 GQA，正确性不依赖 HTP。
 #   默认 GQA_NATIVE；CRISPASR_QWEN3_ASR_GQA_MODE=manual_cont 可在设备上回退对照。
 #
+# 补丁 3（ggml 子模块，**默认不打**，需在 Actions 里显式打开）— make_tensor_clean 缺失分支：
+#   htp-dcache.c 的 make_tensor_clean() 在 dirty range 严格包住张量
+#   （r->start < t_start && t_end < r->end）时三个分支全不命中，range 原样保留，
+#   于是已经 flush 过的张量区间后续还会再 flush 一遍。方向是“多刷”不是“少刷”，
+#   只影响 L2 流量、不影响正确性，所以默认关闭，避免污染补丁 2 的 A/B 测量。
+#   注意：上游 llama.cpp 的 htp/ 目录里没有 htp-dcache.c，这套 dirty-range 机制是
+#   CrispStrobe/ggml fork 独有的，因此这个补丁无处可提上游。
+#
 # 与原 crispasr-android-hexagon.yml 及 dcachefix 完全独立：产物名、artifact、
 # release tag 都不同，不覆盖任何旧包。
 
@@ -34,6 +42,10 @@ on:
         description: "CrispASR commit / branch / tag（默认 pin 到已验证的 b00737b6）"
         required: false
         default: "b00737b6c43b1fae03f6b71915219cd6f9fdee08"
+      apply_dcache_split:
+        description: "同时打 make_tensor_clean 缺失分支补丁（1=开，纯性能，默认关以免污染 GQA A/B）"
+        required: false
+        default: "0"
       dump_on_fail:
         description: "失败时打印构建日志（1=开）"
         required: false
@@ -93,6 +105,20 @@ jobs:
           ! grep -q 'gqa_mode\*/ core_attn::GQA_MANUAL_CONT,' src/qwen3_asr.cpp
           echo "gqa patch applied on crispasr $(git rev-parse --short HEAD)"
 
+      - name: Apply make_tensor_clean split patch (optional)
+        if: inputs.apply_dcache_split == '1'
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/hexagon-dcache-split-containing-range.patch"
+          PATCH=/tmp/hexagon-dcache-split-containing-range.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          git -C ggml apply --verbose "$PATCH"
+          git -C ggml diff --stat
+          grep -q 'Range strictly contains the tensor' ggml/src/ggml-hexagon/htp/htp-dcache.c
+          echo "split patch applied on ggml $(git -C ggml rev-parse --short HEAD)"
+
       - name: Record upstream commits
         run: |
           echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
@@ -108,6 +134,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/workspace" \
             -e CRISPASR_SHA="${{ env.CRISPASR_SHA }}" \
             -e GGML_SHA="${{ env.GGML_SHA }}" \
+            -e APPLY_DCACHE_SPLIT="${{ inputs.apply_dcache_split || '0' }}" \
             ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
             bash -lc '
               set -euo pipefail
@@ -172,6 +199,7 @@ jobs:
                 printf "GGML_HEXAGON:    ON\\n"
                 printf "patch 1:         hex_l2flush 步进 128 -> 64 + syncht (ggml htp/hex-utils.h)\\n"
                 printf "patch 2:         qwen3_asr gqa_mode GQA_MANUAL_CONT -> GQA_NATIVE (src/qwen3_asr.cpp)\\n"
+                printf "patch 3:         make_tensor_clean 严格包含分支拆分 (ggml htp/htp-dcache.c) apply_dcache_split=%s\\n" "$APPLY_DCACHE_SPLIT"
                 printf "\\n验证 A（正确性，不加任何 GGML_HEXAGON_* / CRISPASR_* 环境变量）:\\n"
                 printf "  cd lib && for i in 1 2 3; do LD_LIBRARY_PATH=\\$PWD:/vendor/lib64:/vendor/lib ADSP_LIBRARY_PATH=\\$PWD \\\\\\n"
                 printf "    ../bin/crispasr --backend qwen3 -m /sdcard/gguf/qwen3-asr-1.7b-q8_0.gguf \\\\\\n"
