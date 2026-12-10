@@ -1,0 +1,81 @@
+diff --git a/src/moss_transcribe_diarize.cpp b/src/moss_transcribe_diarize.cpp
+index 11d694ab..845a88f2 100644
+--- a/src/moss_transcribe_diarize.cpp
++++ b/src/moss_transcribe_diarize.cpp
+@@ -232,6 +232,8 @@ struct moss_diarize_context {
+     std::string ask_override; // custom system instruction (set_ask)
+     std::string language;     // language hint
+     bool enc_use_flash = true;
++    // Cast K/V to F16 before ggml_flash_attn_ext. See the encoder graph below.
++    bool enc_kv_f16 = false;
+ };
+ 
+ // ===========================================================================
+@@ -627,7 +629,48 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx,
+         ggml_tensor* attn;
+         if (ctx->enc_use_flash) {
+             // Global bidirectional attention — no mask needed (nullptr = full attention)
+-            attn = ggml_flash_attn_ext(ctx0, Q, K, V, nullptr, attn_scale, 0.0f, 0.0f);
++            //
++            // K/V dtype. K and V come straight out of ggml_mul_mat, so they are
++            // F32. ggml-hexagon's flash-attn solver rejects the op outright in
++            // that case (htp_kparams_solve_flash_attn, htp-kparams.cpp):
++            //
++            //     if ((q->type != GGML_TYPE_F16 && q->type != GGML_TYPE_F32) ||
++            //         (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) ||
++            //         (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0)) {
++            //         return false;
++            //     }
++            //
++            // Q is allowed to stay F32, K/V are not. So on device all 24 encoder
++            // layers fell back to CPU: the scheduler split the encoder graph at
++            // every attention, producing 25 HTP batches, 124 synchronizes and
++            // 433.6 MB of get-tensor + 146.5 MB of set-tensor traffic per 30 s
++            // chunk (Q/K/V and the attention output are 6.14 MB each), plus
++            // 221 GFLOP of attention on the CPU. That, not HTP kernel time, is
++            // what made enc_compute ~24 s while the HTP op profile only
++            // accounted for ~7 s.
++            //
++            // Casting K/V to F16 satisfies the solver. Everything else already
++            // held: n_hmx == 1, DK == DV == 64 (both % 8 == 0), M == 1500 > 1,
++            // no mask, no sinks; hmx_fa_find_chunk_size picks Br=512 Bc=448
++            // needing 4.24 MB of the 8 MB VTCM. Q stays F32, so only K/V lose
++            // precision — the same trade the LLM path already makes, since its
++            // KV cache is F16.
++            //
++            // The CPU fallback is unaffected: ggml_compute_forward_flash_attn_ext_f16
++            // reads K/V through ggml_get_type_traits_cpu(k->type)->vec_dot_type
++            // and ggml_get_type_traits(v->type)->to_float, so mixed Q=F32 /
++            // K=V=F16 is supported there too. Correctness never depends on HTP
++            // claiming the op.
++            //
++            // Default off because it is a precision change and the transcript
++            // md5 is expected to differ; CRISPASR_MOSS_ENC_KV_F16=1 opts in.
++            ggml_tensor* K_fa = K;
++            ggml_tensor* V_fa = V;
++            if (ctx->enc_kv_f16) {
++                K_fa = ggml_cast(ctx0, K, GGML_TYPE_F16);
++                V_fa = ggml_cast(ctx0, V, GGML_TYPE_F16);
++            }
++            attn = ggml_flash_attn_ext(ctx0, Q, K_fa, V_fa, nullptr, attn_scale, 0.0f, 0.0f);
+             attn = ggml_reshape_2d(ctx0, attn, d, T_enc);
+         } else {
+             ggml_tensor* scores = ggml_mul_mat(ctx0, K, Q);
+@@ -1624,6 +1667,17 @@ extern "C" struct moss_diarize_context* moss_diarize_init_from_file(const char*
+         }
+     }
+ 
++    // Encoder K/V dtype for flash attention. Off by default: casting K/V to F16
++    // is what lets ggml-hexagon claim the encoder's FLASH_ATTN_EXT at all (see
++    // moss_diarize_build_encoder_graph), but it is a precision change, so the
++    // transcript md5 is expected to move and the A/B has to be explicit.
++    //   CRISPASR_MOSS_ENC_KV_F16=1  cast K/V to F16 (HTP can claim the op)
++    //   unset / 0                  keep F32 (original behaviour, CPU fallback)
++    {
++        const char* e = std::getenv("CRISPASR_MOSS_ENC_KV_F16");
++        ctx->enc_kv_f16 = (e && e[0] == '1');
++    }
++
+     // Scheduler
+     ggml_backend_t backends[] = {ctx->backend, ctx->backend_cpu};
+     int n_backends = (ctx->backend != ctx->backend_cpu) ? 2 : 1;

@@ -1,0 +1,300 @@
+# 为 Android ARM64 构建 CrispASR（含 ggml-hexagon），在 moss-diarize 现有补丁之上
+# 再加 encoder K/V F16 补丁。
+#
+# 背景：moss-diarize 的 encoder 有 24 层全局注意力，K/V 直接来自 ggml_mul_mat，
+# 类型是 F32。ggml-hexagon 的 flash-attn solver 第一道类型门就把它挡掉了
+# （ggml/src/ggml-hexagon/htp-kparams.cpp, htp_kparams_solve_flash_attn）：
+#
+#     if ((q->type != GGML_TYPE_F16 && q->type != GGML_TYPE_F32) ||
+#         (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) ||
+#         (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0)) {
+#         return false;
+#     }
+#
+# Q 允许 F32，K/V 不允许。设备日志（117 万行 verbose）里 supports-op 只有 24 条
+# no，全部是 encoder 的 FLASH_ATTN_EXT，正好等于层数；LLM 段的 FA 因为 KV cache
+# 是 F16 而被 HTP 正常认领（execute-op FLASH_ATTN 8176 次）。
+#
+# 后果不是「算子慢」而是「图被切碎」：scheduler 在每层 attention 处把 encoder
+# 图切开，24 层 -> 25 个 HTP batch、124 次 synchronize，每层 Q/K/V 三个 6.14 MB
+# 张量 get 回 CPU、attention 输出 6.14 MB set 回去，合计 get 433.6 MB +
+# set 146.5 MB，另有 221 GFLOP 的 attention 落在 CPU。这解释了之前「HTP 单 op
+# 合计只有 ~7.3 s 但 enc_compute 要 24 s」的矛盾。
+#
+# 补丁 patches/moss-diarize-enc-kv-f16.patch：encoder 里把 K/V cast 成 F16 再喂给
+# ggml_flash_attn_ext。solver 的其余条件本来就都满足（n_hmx==1、DK==DV==64 且
+# %8==0、M==1500>1、无 mask 无 sinks；hmx_fa_find_chunk_size 选 Br=512 Bc=448，
+# 需 4.24 MB / 8 MB VTCM），所以这是唯一的阻塞点。Q 保持 F32，只有 K/V 降精度，
+# 与 LLM 段 KV cache 本来就是 F16 的情况一致。
+#
+# CPU 兜底不受影响：ggml_compute_forward_flash_attn_ext_f16 通过
+# ggml_get_type_traits_cpu(k->type)->vec_dot_type 和
+# ggml_get_type_traits(v->type)->to_float 读 K/V，Q=F32 / K=V=F16 的混合组合
+# 在 CPU 上同样支持，正确性不依赖 HTP 是否认领。
+#
+# 默认关闭（CRISPASR_MOSS_ENC_KV_F16 未设 = 保持 F32、保持 CPU fallback），
+# 因为这是精度变化、转写文本 md5 预期会变，A/B 必须显式。
+#
+# 与原 crispasr-android-hexagon.yml、conv2d、gqafix、dcachefix 完全独立：产物名、
+# artifact、release tag 都不同，不覆盖任何旧包。
+
+name: Build CrispASR Android + Hexagon (moss encoder K/V F16)
+
+on:
+  workflow_dispatch:
+    inputs:
+      crispasr_ref:
+        description: "CrispASR commit / tag / branch"
+        required: false
+        default: "b00737b6c43b1fae03f6b71915219cd6f9fdee08"
+      dump_on_fail:
+        description: "失败时打印构建日志（1=开）"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: crispasr-android-hexagon-moss-kvf16.tar.gz
+  RELEASE_TAG: crispasr-android-hexagon-moss-kvf16
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout CrispASR (with ggml submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: CrispStrobe/CrispASR
+          ref: ${{ inputs.crispasr_ref }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Apply Hexagon dcache line-granularity fix
+        run: |
+          set -euo pipefail
+          # 必须带这个补丁：不带的话 libggml-htp-v81.so 与未打补丁的原始构建
+          # 逐字节相同，在 SM8850/HTP v81 上会复现 cache line 错位导致的乱码。
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/hexagon-dcache-line64.patch"
+          PATCH=/tmp/hexagon-dcache-line64.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -8 "$PATCH"
+          git -C ggml apply --verbose "$PATCH"
+          git -C ggml diff --stat
+          grep -q 'const uint32_t line = 64;' ggml/src/ggml-hexagon/htp/hex-utils.h
+          ! grep -q 'i += HEX_L2_LINE_SIZE' ggml/src/ggml-hexagon/htp/hex-utils.h
+          echo "dcache patch applied on ggml $(git -C ggml rev-parse --short HEAD)"
+
+      - name: Apply moss-diarize conv2d-direct lowering (conv_1d stem)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/moss-diarize-conv2d-direct.patch"
+          PATCH=/tmp/moss-diarize-conv2d-direct.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_MOSS_CONV_DIRECT' src/moss_transcribe_diarize.cpp
+          grep -q 'ggml_conv_2d_direct(ctx0, w4, x4, s, 1, p, 0, d, 1)' src/moss_transcribe_diarize.cpp
+          test "$(grep -c 'conv1d(enc.conv' src/moss_transcribe_diarize.cpp)" = "2"
+          ! grep -q 'ggml_conv_1d(ctx0, enc.conv' src/moss_transcribe_diarize.cpp
+          echo "moss-diarize conv patch applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Apply moss-diarize GQA_NATIVE patch
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/moss-diarize-gqa-native.patch"
+          PATCH=/tmp/moss-diarize-gqa-native.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_MOSS_GQA_MODE' src/moss_transcribe_diarize.cpp
+          grep -q 'attn_p.gqa_mode = s_gqa_mode' src/moss_transcribe_diarize.cpp
+          ! grep -q 'attn_p.gqa_mode = core_attn::GQA_MANUAL_CONT' src/moss_transcribe_diarize.cpp
+          echo "moss-diarize GQA patch applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Apply moss-diarize encoder bench split patch
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/moss-diarize-enc-bench.patch"
+          PATCH=/tmp/moss-diarize-enc-bench.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'moss_diarize_bench_stage _b("mel")' src/moss_transcribe_diarize.cpp
+          grep -q 'moss_diarize_bench_stage _b("enc_graph")' src/moss_transcribe_diarize.cpp
+          grep -q 'moss_diarize_bench_stage _b("enc_io_set")' src/moss_transcribe_diarize.cpp
+          grep -q 'moss_diarize_bench_stage _b("enc_compute")' src/moss_transcribe_diarize.cpp
+          grep -q 'moss_diarize_bench_stage _b("enc_io_get")' src/moss_transcribe_diarize.cpp
+          grep -q 'static std::vector<float> twiddle' src/moss_transcribe_diarize.cpp
+          echo "moss-diarize enc bench patch applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Apply moss-diarize encoder K/V F16 patch
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/moss-diarize-enc-kv-f16.patch"
+          PATCH=/tmp/moss-diarize-enc-kv-f16.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          # encoder 的 K/V cast 成 F16，让 ggml-hexagon 能认领 FLASH_ATTN_EXT。
+          # 必须最后打：它改的是 enc_use_flash 分支，紧贴 bench 补丁之后的行。
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_MOSS_ENC_KV_F16' src/moss_transcribe_diarize.cpp
+          grep -q 'ggml_cast(ctx0, K, GGML_TYPE_F16)' src/moss_transcribe_diarize.cpp
+          grep -q 'ggml_cast(ctx0, V, GGML_TYPE_F16)' src/moss_transcribe_diarize.cpp
+          grep -q 'ggml_flash_attn_ext(ctx0, Q, K_fa, V_fa' src/moss_transcribe_diarize.cpp
+          # 默认必须是关：未设 env 时保持 F32 + CPU fallback，行为与旧包一致。
+          grep -q 'ctx->enc_kv_f16 = (e && e\[0\] == .1.)' src/moss_transcribe_diarize.cpp
+          grep -q 'bool enc_kv_f16 = false;' src/moss_transcribe_diarize.cpp
+          echo "moss-diarize enc K/V F16 patch applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Record upstream commits
+        run: |
+          echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "GGML_SHA=$(git -C ggml rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='crispasr %h %s'
+          git -C ggml log -1 --format='ggml %h %s'
+
+      - name: Build (Snapdragon toolchain image)
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -e CRISPASR_SHA="${{ env.CRISPASR_SHA }}" \
+            -e GGML_SHA="${{ env.GGML_SHA }}" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+              set -euo pipefail
+              cd /workspace
+
+              echo "=== toolchain env ==="
+              echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+              echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+              echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+
+              rm -rf build-android pkg
+
+              echo "=== configure ==="
+              cmake -S . -B build-android -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=arm64-v8a \
+                -DANDROID_PLATFORM=android-28 \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+                -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+                -DGGML_HEXAGON=ON \
+                -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+                -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+                -DPREBUILT_LIB_DIR="toolv21_v81" \
+                -DGGML_NATIVE=OFF \
+                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2+sme2" \
+                -DGGML_OPENMP=ON \
+                -DCRISPASR_BUILD_TESTS=OFF \
+                -DCRISPASR_BUILD_SERVER=OFF \
+                -DCRISPASR_CURL=OFF \
+              || { echo "=== configure FAILED ==="; exit 4; }
+
+              echo "=== build: crispasr ==="
+              cmake --build build-android --target crispasr -j"$(nproc)" || { echo "=== build FAILED ==="; exit 5; }
+
+              echo "=== build HTP skels ==="
+              cmake --build build-android --target htp-v73 htp-v75 htp-v79 htp-v81 -j"$(nproc)" \
+                || echo "!!! skel 构建失败（继续看产物）"
+
+              echo "=== collect ==="
+              mkdir -p pkg/bin pkg/lib
+              cp build-android/bin/crispasr pkg/bin/ 2>/dev/null || find build-android -name crispasr -type f -exec cp {} pkg/bin/ \;
+              find build-android -name "*.so" -type f -exec cp -n {} pkg/lib/ \; 2>/dev/null || true
+              OMPLIB=$(find "$ANDROID_NDK_ROOT" -path "*/linux/aarch64/libomp.so" -type f 2>/dev/null | head -1)
+              echo "libomp: ${OMPLIB:-（未找到）}"
+              [ -n "$OMPLIB" ] && cp "$OMPLIB" pkg/lib/ || true
+
+              STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name "llvm-strip" -type f 2>/dev/null | head -1)
+              [ -z "$STRIP" ] && STRIP=$(command -v strip || true)
+              [ -n "$STRIP" ] && { "$STRIP" --strip-unneeded pkg/bin/crispasr 2>/dev/null || true; }
+
+              echo "htp 符号命中: $(strings pkg/bin/crispasr 2>/dev/null | grep -ciE "htp_iface|ggml-hex|htp-drv")"
+              echo "skel 数量: $(ls pkg/lib/libggml-htp-v*.so 2>/dev/null | wc -l)"
+              ls -lh pkg/bin pkg/lib
+
+              {
+                printf "crispasr commit: %s\n" "$CRISPASR_SHA"
+                printf "ggml commit:     %s\n" "$GGML_SHA"
+                printf "GGML_HEXAGON:    ON\n"
+                printf "patch 1:         hexagon dcache line64 (ggml htp/hex-utils.h)\n"
+                printf "patch 2:         moss-diarize conv_1d stem -> CONV_2D\n"
+                printf "patch 3:         moss-diarize LLM GQA_NATIVE default\n"
+                printf "patch 4:         moss-diarize encoder bench 子阶段 + twiddle DFT\n"
+                printf "patch 5:         moss-diarize encoder K/V -> F16 before flash_attn_ext\n"
+                printf "\nmoss-diarize encoder K/V F16（默认关，未设 env = 保持 F32 + CPU fallback）:\n"
+                printf "  CRISPASR_MOSS_ENC_KV_F16=1 ../bin/crispasr --backend moss-diarize ...\n"
+                printf "  目标: encoder 的 24 个 FLASH_ATTN_EXT 从 CPU 回到 HTP。\n"
+                printf "  判据: execute-op FLASH_ATTN 从 0 变成 24，enc_compute 从 ~24s 下降。\n"
+                printf "\n零精度损失对照（不用改代码）:\n"
+                printf "  CRISPASR_MOSS_DIARIZE_ENC_MANUAL=1  手动 attention 走 MUL_MAT+SOFT_MAX\n"
+                printf "\n阶段计时:\n"
+                printf "  CRISPASR_MOSS_DIARIZE_BENCH=1 ../bin/crispasr --backend moss-diarize ...\n"
+                printf "  子阶段: mel / enc_graph / enc_io_set / enc_compute / enc_io_get\n"
+                printf "\n数值注意: K/V 从 F32 降到 F16，attention 分数不再逐位相同，\n"
+                printf "转写文本 md5 预期会变；A/B 时请同时记录文本。\n"
+              } > pkg/BUILD_INFO.txt
+            '
+
+      - name: Dump build diagnostics on failure
+        if: failure() && inputs.dump_on_fail == '1'
+        run: |
+          find build-android -maxdepth 2 -name "*.log" -exec sh -c 'echo "--- $1 ---"; tail -40 "$1"' _ {} \; 2>/dev/null | head -150 || true
+          tail -60 build-android/CMakeFiles/CMakeError.log 2>/dev/null || true
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          tar -czf "$PACKAGE_FILE" -C pkg .
+          ls -lh "$PACKAGE_FILE"
+          sha256sum "$PACKAGE_FILE" | tee "$PACKAGE_FILE.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-android-hexagon-moss-kvf16
+          path: |
+            ${{ env.PACKAGE_FILE }}
+            ${{ env.PACKAGE_FILE }}.sha256
+          if-no-files-found: error
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          printf '%s\n' \
+            "CrispASR for Android arm64 with ggml-hexagon + moss-diarize encoder K/V F16." \
+            "" \
+            "crispasr @ $CRISPASR_SHA, ggml @ $GGML_SHA" \
+            "Test: CRISPASR_MOSS_ENC_KV_F16=1 casts the encoder K/V to F16 so ggml-hexagon can claim FLASH_ATTN_EXT." \
+            "Default off: without the env the graph is unchanged (F32 K/V, CPU fallback)." \
+            "run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$notes"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "CrispASR Android + Hexagon (moss encoder K/V F16)" --notes-file "$notes" --prerelease
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "CrispASR Android + Hexagon (moss encoder K/V F16)" --notes-file "$notes" --prerelease
+          fi
+          gh release upload "$RELEASE_TAG" "$PACKAGE_FILE" "$PACKAGE_FILE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
