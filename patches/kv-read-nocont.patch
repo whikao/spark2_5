@@ -1,0 +1,49 @@
+diff --git a/src/core/attention.h b/src/core/attention.h
+index fd0a72c1..32c6df56 100644
+--- a/src/core/attention.h
++++ b/src/core/attention.h
+@@ -931,8 +931,28 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
+     const bool want_f32_read = s_kv_read_f32 || p.force_kv_read_f32 || kv_f16_repeat_on_vulkan;
+     const bool need_dequant_k = ggml_is_quantized(kv_k->type) || (want_f32_read && kv_k->type != GGML_TYPE_F32);
+     const bool need_dequant_v = ggml_is_quantized(kv_v->type) || (want_f32_read && kv_v->type != GGML_TYPE_F32);
+-    ggml_tensor* Kfull = need_dequant_k ? ggml_cast(ctx0, k_layer_view, GGML_TYPE_F32) : ggml_cont(ctx0, k_layer_view);
+-    ggml_tensor* Vfull = need_dequant_v ? ggml_cast(ctx0, v_layer_view, GGML_TYPE_F32) : ggml_cont(ctx0, v_layer_view);
++    // CRISPASR_KV_READ_NOCONT=1 hands the strided per-layer cache view straight
++    // to flash_attn_ext instead of materialising it with ggml_cont(). The cache
++    // is allocated [hd, max_ctx, n_kv, n_layers], so when Lk < max_ctx the view's
++    // nb[2] (hd*max_ctx*elem) != nb[1]*Lk and it is NOT contiguous -- the cont
++    // then copies the whole Lk-long history for every layer on every decoded
++    // token. Measured on SM8850 / HTP v81 with moss-diarize: 16352 CONT ops of
++    // shape 128:8:1 f16 (28 layers x K/V x 292 tokens), 1782 ms of a 10301 ms
++    // run (17.3%), i.e. O(n^2) traffic. ggml-hexagon's
++    // htp_kparams_solve_flash_attn() has no ggml_is_contiguous() gate, so the
++    // copy is wasted there. Default off: other backends may assume the
++    // contiguous F16 tensor (Metal CPY, Vulkan f16 REPEAT -- see the notes
++    // above), so this stays opt-in. Gated on !gqa_manual_repeat because
++    // ggml_reshape_4d below needs a contiguous source.
++    static const bool s_kv_read_nocont = []() {
++        const char* s = std::getenv("CRISPASR_KV_READ_NOCONT");
++        return s && *s && std::strcmp(s, "0") != 0;
++    }();
++    const bool skip_kv_cont = s_kv_read_nocont && !gqa_manual_repeat;
++    ggml_tensor* Kfull = need_dequant_k ? ggml_cast(ctx0, k_layer_view, GGML_TYPE_F32)
++                                        : (skip_kv_cont ? k_layer_view : ggml_cont(ctx0, k_layer_view));
++    ggml_tensor* Vfull = need_dequant_v ? ggml_cast(ctx0, v_layer_view, GGML_TYPE_F32)
++                                        : (skip_kv_cont ? v_layer_view : ggml_cont(ctx0, v_layer_view));
+ 
+     // ---- GQA expansion ----
+     if (gqa_manual_repeat) {
+@@ -992,6 +1012,13 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
+         return std::strcmp(s, "0") != 0 ? 1 : 0;
+     }();
+     const bool use_eager = (s_eager_env >= 0) ? (s_eager_env == 1) : p.eager_f32_attn;
++    // CRISPASR_KV_READ_NOCONT only relaxes the flash-attn input; the eager path
++    // feeds Kfull/Vfull to ggml_mul_mat, whose HTP solver is stricter about
++    // src0 layout, so restore the contiguous materialisation there.
++    if (use_eager && skip_kv_cont) {
++        Kfull = ggml_cont(ctx0, Kfull);
++        Vfull = ggml_cont(ctx0, Vfull);
++    }
+     ggml_tensor* attn;
+     if (use_eager) {
+         ggml_tensor* scores = ggml_mul_mat(ctx0, Kfull, Q); // (Lk, T, n_q)
