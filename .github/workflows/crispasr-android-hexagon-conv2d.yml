@@ -5,17 +5,29 @@
 # 中间张量，MUL_MAT 再把它整块读回来。对 conv2/conv3 来说 IC*KH*KW = 480*3*3
 # = 4320，这个中间张量每层要写一遍、读一遍。
 #
-# 本 workflow 在 CrispASR 侧打 patches/qwen3-asr-conv2d-direct.patch：把这三个
-# conv 换成 ggml_conv_2d_direct()，直接发出 GGML_OP_CONV_2D。Hexagon 后端对
-# CONV_2D 走 htp_kparams_conv2d_win / _tiled 的隐式 GEMM（滑窗直接在 VTCM 里
-# 打包成 fp16 crouton），完全没有 im2col 中间张量。
+# 本 workflow 在 CrispASR 侧打两个 conv 补丁：
+#
+#   patches/crisp-audio-conv2d-direct.patch  ← 真正生效的那个
+#     改 crisp_audio/src/audio_tower.cpp 的 build_graph_qwen_omni()。qwen3-asr
+#     正常推理时 qwen3_asr_run_encoder() 先取 crisp_audio 上下文，成功就直接
+#     return crisp_audio_encode()，走的就是这个文件。设备上实测：只打
+#     qwen3_asr.cpp 那个补丁时，CRISPASR_QWEN3_ASR_CONV_DIRECT=1/3 都完全无效
+#     （CONV_2D: 0  IM2COL: 3），因为那 6 个调用点是死代码。
+#
+#   patches/qwen3-asr-conv2d-direct.patch   ← 兜底路径
+#     改 src/qwen3_asr.cpp 的两处图构建。仅当 crisp_audio 加载失败、fallback 到
+#     in-tree 实现时才会执行。保留它是为了两条路径行为一致。
+#
+# 两者都把 ggml_conv_2d() 换成 ggml_conv_2d_direct()，直接发出 GGML_OP_CONV_2D。
+# Hexagon 后端对 CONV_2D 走 htp_kparams_conv2d_win / _tiled 的隐式 GEMM（滑窗
+# 直接在 VTCM 里打包成 fp16 crouton），完全没有 im2col 中间张量。
 #
 # 输出 layout 与类型和原来完全一致（ne = {OW, OH, OC, N}, F32），是 drop-in 替换。
 # 但数值不逐位相同：CONV_2D 的 HMX 内核用 fp16 tile 累加（conv2d-ops.c 的
 # conv2d_hmx_wpack_thread 把 F32 权重转成 __fp16），而 IM2COL+MUL_MAT 全程 F32。
 #
-# 补丁默认关闭（CRISPASR_QWEN3_ASR_CONV_DIRECT 未设置 = 走原来的 IM2COL+MUL_MAT），
-# 需要显式设环境变量才生效：
+# 补丁默认关闭（CRISP_AUDIO_CONV_DIRECT / CRISPASR_QWEN3_ASR_CONV_DIRECT 未设置
+# = 走原来的 IM2COL+MUL_MAT），需要显式设环境变量才生效：
 #   1 = 三个 conv 全走 CONV_2D
 #   2 = 只 conv2/conv3（conv1 的 Cin=1）
 #   3 = 只 conv1
@@ -96,11 +108,30 @@ jobs:
           ! grep -q 'gqa_mode*/ core_attn::GQA_MANUAL_CONT,' src/qwen3_asr.cpp
           echo "gqa patch applied on crispasr $(git rev-parse --short HEAD)"
 
-      - name: Apply audio conv2d-direct lowering
+      - name: Apply audio conv2d-direct lowering (crisp_audio — the live path)
         run: |
           set -euo pipefail
           # 本 job checkout 的是 CrispStrobe/CrispASR（工作区是它的树），
           # 补丁文件在 spark2_5 仓库里，所以从本仓库 raw 拉下来。
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/crisp-audio-conv2d-direct.patch"
+          PATCH=/tmp/crisp-audio-conv2d-direct.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          # 三个 conv 调用点必须全部走 conv2d() 包装，不能再有裸 ggml_conv_2d。
+          grep -q 'CRISP_AUDIO_CONV_DIRECT' crisp_audio/src/audio_tower.cpp
+          grep -q 'CRISPASR_QWEN3_ASR_CONV_DIRECT' crisp_audio/src/audio_tower.cpp
+          grep -q 'ggml_conv_2d_direct(g, kernel, input, 2, 2, 1, 1, 1, 1)' crisp_audio/src/audio_tower.cpp
+          test "$(grep -c 'cur = conv2d(w.conv' crisp_audio/src/audio_tower.cpp)" = "3"
+          ! grep -q 'ggml_conv_2d(g, w.conv[123]_w' crisp_audio/src/audio_tower.cpp
+          echo "crisp_audio conv2d patch applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Apply audio conv2d-direct lowering (qwen3_asr — fallback path)
+        run: |
+          set -euo pipefail
           PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/qwen3-asr-conv2d-direct.patch"
           PATCH=/tmp/qwen3-asr-conv2d-direct.patch
           echo "fetching $PATCH_URL"
@@ -189,14 +220,22 @@ jobs:
                 printf "ggml commit:     %s\n" "$GGML_SHA"
                 printf "GGML_HEXAGON:    ON\n"
                 printf "patch:           hexagon dcache line64 + audio conv -> ggml_conv_2d_direct\n"
+                printf "  live path:     crisp_audio/src/audio_tower.cpp (build_graph_qwen_omni)\n"
+                printf "  fallback path: src/qwen3_asr.cpp (only if crisp_audio fails to load)\n"
                 printf "gqa_native:      ${{ inputs.apply_gqa == '1' && 'on' || 'off' }}\n"
-                printf "\n默认行为不变（未设 CRISPASR_QWEN3_ASR_CONV_DIRECT = IM2COL+MUL_MAT）。\n"
+                printf "\n默认行为不变（未设 CRISP_AUDIO_CONV_DIRECT = IM2COL+MUL_MAT）。\n"
                 printf "启用隐式 GEMM（去掉 im2col 中间张量，fp16 tile 累加）:\n"
                 printf "  cd lib && LD_LIBRARY_PATH=\$PWD:/vendor/lib64:/vendor/lib ADSP_LIBRARY_PATH=\$PWD \\\n"
-                printf "    CRISPASR_QWEN3_ASR_CONV_DIRECT=1 \\\n"
+                printf "    CRISP_AUDIO_CONV_DIRECT=1 \\\n"
                 printf "    ../bin/crispasr --backend qwen3 -m /sdcard/gguf/qwen3-asr-1.7b-q8_0.gguf \\\n"
                 printf "    -f /sdcard/120s.wav -t 5 -l en\n"
                 printf "\n取值: 1=三个 conv 全走 CONV_2D  2=只 conv2/conv3  3=只 conv1\n"
+                printf "别名: CRISPASR_QWEN3_ASR_CONV_DIRECT 等价\n"
+                printf "\n验证是否真的走了 CONV_2D（应为 CONV_2D 3 / IM2COL 0）:\n"
+                printf "  GGML_HEXAGON_PROFILE=1 CRISP_AUDIO_CONV_DIRECT=1 ../bin/crispasr ... 2> /sdcard/p.log\n"
+                printf "  grep -c 'profile-op CONV_2D' /sdcard/p.log; grep -c 'profile-op IM2COL' /sdcard/p.log\n"
+                printf "\n数值注意: CONV_2D 走 HMX fp16 tile 累加，与 IM2COL+MUL_MAT 的 F32 路径\n"
+                printf "不逐位相同，输出文本可能有个别字差异。\n"
               } > pkg/BUILD_INFO.txt
             '
 
@@ -232,7 +271,8 @@ jobs:
             "CrispASR for Android arm64 with ggml-hexagon + audio conv2d-direct lowering." \
             "" \
             "crispasr @ $CRISPASR_SHA (+ conv2d-direct patch), ggml @ $GGML_SHA" \
-            "Test: set CRISPASR_QWEN3_ASR_CONV_DIRECT=1 to route audio convs through GGML_OP_CONV_2D implicit GEMM." \
+            "Live path is crisp_audio/src/audio_tower.cpp; src/qwen3_asr.cpp is only the fallback." \
+            "Test: set CRISP_AUDIO_CONV_DIRECT=1 (alias CRISPASR_QWEN3_ASR_CONV_DIRECT=1) to route audio convs through GGML_OP_CONV_2D implicit GEMM." \
             "run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$notes"
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "CrispASR Android + Hexagon (conv2d-direct)" --notes-file "$notes" --prerelease

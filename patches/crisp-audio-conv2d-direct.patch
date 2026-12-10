@@ -1,0 +1,71 @@
+diff --git a/crisp_audio/src/audio_tower.cpp b/crisp_audio/src/audio_tower.cpp
+index 08c73cf1..348c8c2e 100644
+--- a/crisp_audio/src/audio_tower.cpp
++++ b/crisp_audio/src/audio_tower.cpp
+@@ -493,21 +493,63 @@ ggml_cgraph* build_graph_qwen_omni(crisp_audio_context& ctx, int T_chunk, int nu
+         return ggml_cast(g, ggml_reshape_4d(g, b, 1, 1, b->ne[0], 1), GGML_TYPE_F32);
+     };
+ 
+-    ggml_tensor* cur = ggml_conv_2d(g, w.conv1_w, mel, 2, 2, 1, 1, 1, 1);
++    // --- conv lowering ------------------------------------------------------
++    // ggml_conv_2d() lowers to IM2COL + MUL_MAT: it materialises an
++    // [N*OH*OW, IC*KH*KW] intermediate in DDR and then runs a separate MUL_MAT
++    // over it. For conv2/conv3 IC*KH*KW = 480*3*3 = 4320, so that buffer is
++    // written once and read back once per conv.
++    //
++    // ggml_conv_2d_direct() emits GGML_OP_CONV_2D instead, which the Hexagon
++    // backend runs as an implicit GEMM over sliding windows (htp-kparams.cpp
++    // htp_kparams_conv2d_win / _tiled) with no im2col intermediate at all.
++    //
++    // Output layout and type are identical for both (ne = {OW, OH, OC, N},
++    // F32), so this is a drop-in swap. Numerics are NOT identical: the CONV_2D
++    // HMX kernels accumulate in fp16 tiles, while IM2COL+MUL_MAT stays F32.
++    //
++    // Env gate (default OFF = unchanged IM2COL+MUL_MAT):
++    //   unset / "0"  IM2COL + MUL_MAT
++    //   "1"          CONV_2D for all three convs
++    //   "2"          CONV_2D for conv2/conv3 only (conv1 has Cin=1)
++    //   "3"          CONV_2D for conv1 only
++    // CRISP_AUDIO_CONV_DIRECT is canonical; CRISPASR_QWEN3_ASR_CONV_DIRECT is
++    // accepted as an alias so the qwen3-asr test scripts keep working.
++    const int conv_direct_mode = []() {
++        const char* e = getenv("CRISP_AUDIO_CONV_DIRECT");
++        if (!e || !*e) {
++            e = getenv("CRISPASR_QWEN3_ASR_CONV_DIRECT");
++        }
++        if (!e || !*e) {
++            return 0;
++        }
++        const int v = atoi(e);
++        return (v >= 0 && v <= 3) ? v : 0;
++    }();
++
++    auto conv2d = [&](ggml_tensor* kernel, ggml_tensor* input, int which) {
++        const bool direct = (conv_direct_mode == 1) || (conv_direct_mode == 2 && which >= 2) ||
++                            (conv_direct_mode == 3 && which == 1);
++        if (direct) {
++            return ggml_conv_2d_direct(g, kernel, input, 2, 2, 1, 1, 1, 1);
++        }
++        return ggml_conv_2d(g, kernel, input, 2, 2, 1, 1, 1, 1);
++    };
++
++    ggml_tensor* cur = conv2d(w.conv1_w, mel, 1);
+     cur = ggml_add(g, cur, bias_4d(w.conv1_b));
+     cur = ggml_gelu_erf(g, cur);
+     if (getenv("CRISP_AUDIO_DUMP_STAGES")) {
+         ggml_set_name(cur, "conv1_out");
+         ggml_set_output(cur);
+     }
+-    cur = ggml_conv_2d(g, w.conv2_w, cur, 2, 2, 1, 1, 1, 1);
++    cur = conv2d(w.conv2_w, cur, 2);
+     cur = ggml_add(g, cur, bias_4d(w.conv2_b));
+     cur = ggml_gelu_erf(g, cur);
+     if (getenv("CRISP_AUDIO_DUMP_STAGES")) {
+         ggml_set_name(cur, "conv2_out");
+         ggml_set_output(cur);
+     }
+-    cur = ggml_conv_2d(g, w.conv3_w, cur, 2, 2, 1, 1, 1, 1);
++    cur = conv2d(w.conv3_w, cur, 3);
+     cur = ggml_add(g, cur, bias_4d(w.conv3_b));
+     cur = ggml_gelu_erf(g, cur);
+     if (getenv("CRISP_AUDIO_DUMP_STAGES")) {
