@@ -22,6 +22,54 @@ jobs:
           ref: master
           fetch-depth: 1
 
+      - name: Apply LLAMA_MMAP_RANDOM patch (Engram random-read hint)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mr
+          cat > /tmp/mr/b64.txt <<'B64_EOF'
+            ZGlmZiAtLWdpdCBhL3NyYy9sbGFtYS1tbWFwLmNwcCBiL3NyYy9sbGFtYS1tbWFwLmNwcAotLS0gYS9zcmMvbGxhbWEtbW1h
+            cC5jcHAKKysrIGIvc3JjL2xsYW1hLW1tYXAuY3BwCkBAIC03MTEsMTEgKzcxMSwyMCBAQCBzdHJ1Y3QgbGxhbWFfbW1hcDo6
+            aW1wbCB7CiAgICAgICAgIHNpemUgPSBmaWxlLT5zaXplKCk7CiAgICAgICAgIGludCBmZCA9IGZpbGUtPmZpbGVfaWQoKTsK
+            ICAgICAgICAgaW50IGZsYWdzID0gTUFQX1NIQVJFRDsKLSAgICAgICAgaWYgKG51bWEpIHsgcHJlZmV0Y2ggPSAwOyB9Cisg
+            ICAgICAgIGNvbnN0IGNoYXIgKiBlbnZfbW1hcF9yYW5kb20gPSBnZXRlbnYoIkxMQU1BX01NQVBfUkFORE9NIik7CisgICAg
+            ICAgIGNvbnN0IGJvb2wgbW1hcF9yYW5kb20gPSBlbnZfbW1hcF9yYW5kb20gIT0gbnVsbHB0ciAmJiBlbnZfbW1hcF9yYW5k
+            b21bMF0gIT0gJ1wwJyAmJiBzdGQ6OnN0cmNtcChlbnZfbW1hcF9yYW5kb20sICIwIikgIT0gMDsKKyAgICAgICAgaWYgKG51
+            bWEgfHwgbW1hcF9yYW5kb20pIHsgcHJlZmV0Y2ggPSAwOyB9CiAjaWZkZWYgX19saW51eF9fCi0gICAgICAgIGlmIChwb3Np
+            eF9mYWR2aXNlKGZkLCAwLCAwLCBQT1NJWF9GQURWX1NFUVVFTlRJQUwpKSB7Ci0gICAgICAgICAgICBMTEFNQV9MT0dfV0FS
+            Tigid2FybmluZzogcG9zaXhfZmFkdmlzZSguLiwgUE9TSVhfRkFEVl9TRVFVRU5USUFMKSBmYWlsZWQ6ICVzXG4iLAotICAg
+            ICAgICAgICAgICAgICAgICBzdHJlcnJvcihlcnJubykpOworICAgICAgICBpZiAobW1hcF9yYW5kb20pIHsKKyAgICAgICAg
+            ICAgIGlmIChwb3NpeF9mYWR2aXNlKGZkLCAwLCAwLCBQT1NJWF9GQURWX1JBTkRPTSkpIHsKKyAgICAgICAgICAgICAgICBM
+            TEFNQV9MT0dfV0FSTigid2FybmluZzogcG9zaXhfZmFkdmlzZSguLiwgUE9TSVhfRkFEVl9SQU5ET00pIGZhaWxlZDogJXNc
+            biIsCisgICAgICAgICAgICAgICAgICAgICAgICBzdHJlcnJvcihlcnJubykpOworICAgICAgICAgICAgfQorICAgICAgICB9
+            IGVsc2UgeworICAgICAgICAgICAgaWYgKHBvc2l4X2ZhZHZpc2UoZmQsIDAsIDAsIFBPU0lYX0ZBRFZfU0VRVUVOVElBTCkp
+            IHsKKyAgICAgICAgICAgICAgICBMTEFNQV9MT0dfV0FSTigid2FybmluZzogcG9zaXhfZmFkdmlzZSguLiwgUE9TSVhfRkFE
+            Vl9TRVFVRU5USUFMKSBmYWlsZWQ6ICVzXG4iLAorICAgICAgICAgICAgICAgICAgICAgICAgc3RyZXJyb3IoZXJybm8pKTsK
+            KyAgICAgICAgICAgIH0KICAgICAgICAgfQogICAgICAgICAvLyBNQVBfUE9QVUxBVEUgd291bGQgZmF1bHQgaW4gdGhlIGxh
+            enkgcmFuZ2VzIHRvbwogICAgICAgICBpZiAocHJlZmV0Y2ggJiYgbGF6eV9yYW5nZXMuZW1wdHkoKSkgeyBmbGFncyB8PSBN
+            QVBfUE9QVUxBVEU7IH0KQEAgLTc0Niw3ICs3NTUsNyBAQCBzdHJ1Y3QgbGxhbWFfbW1hcDo6aW1wbCB7CiAgICAgICAgIGZv
+            ciAoY29uc3QgYXV0byAmIHJhbmdlIDogbGF6eV9yYW5nZXMpIHsKICAgICAgICAgICAgIGFkdmlzZShyYW5nZS5maXJzdCwg
+            cmFuZ2Uuc2Vjb25kLCBQT1NJWF9NQURWX1JBTkRPTSwgIlBPU0lYX01BRFZfUkFORE9NIik7CiAgICAgICAgIH0KLSAgICAg
+            ICAgaWYgKG51bWEpIHsKKyAgICAgICAgaWYgKG51bWEgfHwgbW1hcF9yYW5kb20pIHsKICAgICAgICAgICAgIGlmIChwb3Np
+            eF9tYWR2aXNlKGFkZHIsIGZpbGUtPnNpemUoKSwgUE9TSVhfTUFEVl9SQU5ET00pKSB7CiAgICAgICAgICAgICAgICAgTExB
+            TUFfTE9HX1dBUk4oIndhcm5pbmc6IHBvc2l4X21hZHZpc2UoLi4sIFBPU0lYX01BRFZfUkFORE9NKSBmYWlsZWQ6ICVzXG4i
+            LAogICAgICAgICAgICAgICAgICAgICAgICAgc3RyZXJyb3IoZXJybm8pKTsK
+          B64_EOF
+          tr -d '[:space:]' < /tmp/mr/b64.txt | base64 -d > /tmp/mr/mmap-random.patch
+          echo "patch bytes: $(wc -c < /tmp/mr/mmap-random.patch)"
+          if git apply --check -p1 /tmp/mr/mmap-random.patch 2>/dev/null; then
+            git apply -p1 /tmp/mr/mmap-random.patch
+          else
+            echo "::warning::patch does not apply cleanly, trying 3-way"
+            git apply -3 -p1 /tmp/mr/mmap-random.patch
+          fi
+          for marker in 'getenv("LLAMA_MMAP_RANDOM")' 'POSIX_FADV_RANDOM' 'numa || mmap_random'; do
+            if ! grep -qF "$marker" src/llama-mmap.cpp; then
+              echo "ERROR: missing marker: $marker"
+              exit 1
+            fi
+            echo "OK marker: $marker"
+          done
+
       - name: Record upstream commit
         run: echo "UPSTREAM_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
