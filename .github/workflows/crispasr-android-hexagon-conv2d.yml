@@ -164,6 +164,25 @@ jobs:
           ! grep -q 'ggml_conv_1d(ctx0, enc.conv' src/moss_transcribe_diarize.cpp
           echo "moss-diarize conv patch applied on crispasr $(git rev-parse --short HEAD)"
 
+      - name: Apply moss-diarize GQA_NATIVE patch
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/moss-diarize-gqa-native.patch"
+          PATCH=/tmp/moss-diarize-gqa-native.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          # moss-diarize 的 LLM 之前写死 GQA_MANUAL_CONT，每层每 token 都把
+          # 8 个 KV head 用 repeat+cont 展开成 16 个（实测 16352 REPEAT +
+          # 40954 CONT，占 HTP 侧 13.8s 中的 6.4s）。改成 GQA_NATIVE。
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_MOSS_GQA_MODE' src/moss_transcribe_diarize.cpp
+          grep -q 'attn_p.gqa_mode = s_gqa_mode' src/moss_transcribe_diarize.cpp
+          ! grep -q 'attn_p.gqa_mode = core_attn::GQA_MANUAL_CONT' src/moss_transcribe_diarize.cpp
+          echo "moss-diarize GQA patch applied on crispasr $(git rev-parse --short HEAD)"
+
       - name: Record upstream commits
         run: |
           echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
@@ -242,6 +261,7 @@ jobs:
                 printf "  live path:     crisp_audio/src/audio_tower.cpp (build_graph_qwen_omni)\n"
                 printf "  fallback path: src/qwen3_asr.cpp (only if crisp_audio fails to load)\n"
                 printf "  moss-diarize:  src/moss_transcribe_diarize.cpp (conv_1d stem -> CONV_2D)\n"
+                printf "  moss gqa:      src/moss_transcribe_diarize.cpp (GQA_NATIVE default)\n"
                 printf "gqa_native:      ${{ inputs.apply_gqa == '1' && 'on' || 'off' }}\n"
                 printf "\n默认行为不变（未设 env = IM2COL+MUL_MAT）。\n"
                 printf "\nqwen3-asr 启用隐式 GEMM（实测 30s -28%%, 120s -26%%, 文本 md5 一致）:\n"

@@ -1,0 +1,40 @@
+diff --git a/src/moss_transcribe_diarize.cpp b/src/moss_transcribe_diarize.cpp
+index 11d694ab..ab2ceb5e 100644
+--- a/src/moss_transcribe_diarize.cpp
++++ b/src/moss_transcribe_diarize.cpp
+@@ -932,7 +932,34 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
+     attn_p.rope_beta_slow = 1.0f;
+     attn_p.attn_scale = 1.0f / std::sqrt((float)head_dim);
+     attn_p.qk_norm_eps = hp.llm_rms_eps;
+-    attn_p.gqa_mode = core_attn::GQA_MANUAL_CONT;
++    // GQA mode. GQA_MANUAL_CONT (the previous value) expands the n_kv KV heads
++    // into n_q query heads with ggml_repeat_4d + ggml_cont over the WHOLE K/V
++    // history, once per layer per decoded token. On device that measured as
++    // 16352 REPEAT + 40954 CONT ops costing 6.4 s of the 13.8 s HTP budget
++    // (46%), and it grows as O(Lk) per token.
++    //
++    // GQA_NATIVE hands the n_kv-head K/V straight to ggml_flash_attn_ext, which
++    // does the head grouping internally (it takes the GQA factor G = n_q/n_kv).
++    // ggml-hexagon's flash-attn solver already handles that natively:
++    // htp_kparams_solve_flash_attn reads n_kv_heads from k->ne[2] and sets
++    // kparams->G. Here n_heads=16, n_kv_heads=8 so G=2 and 32 % G == 0, which
++    // keeps the HMX tile path eligible exactly as it was with G == 1. If the op
++    // is ever not claimed, CPU flash_attn_ext handles GQA too, so correctness
++    // does not depend on HTP.
++    //
++    // Default is GQA_NATIVE; CRISPASR_MOSS_GQA_MODE restores the old graph
++    // without a rebuild (manual_cont / manual_nocont / broadcast).
++    static const core_attn::GqaMode s_gqa_mode = []() {
++        const char* e = std::getenv("CRISPASR_MOSS_GQA_MODE");
++        if (e && *e) {
++            if (std::strcmp(e, "manual_cont") == 0)   return core_attn::GQA_MANUAL_CONT;
++            if (std::strcmp(e, "manual_nocont") == 0) return core_attn::GQA_MANUAL_NOCONT;
++            if (std::strcmp(e, "broadcast") == 0)     return core_attn::GQA_BROADCAST;
++        }
++        return core_attn::GQA_NATIVE;
++    }();
++
++    attn_p.gqa_mode = s_gqa_mode;
+     attn_p.rope_type = GGML_ROPE_TYPE_NEOX;
+ 
+     ggml_tensor* cur = embeds_in;
