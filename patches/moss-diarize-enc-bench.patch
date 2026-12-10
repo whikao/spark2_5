@@ -1,0 +1,117 @@
+diff --git a/src/moss_transcribe_diarize.cpp b/src/moss_transcribe_diarize.cpp
+index 11d694ab..e8fc9670 100644
+--- a/src/moss_transcribe_diarize.cpp
++++ b/src/moss_transcribe_diarize.cpp
+@@ -415,12 +415,40 @@ static bool moss_diarize_load_model(moss_diarize_model& model, moss_diarize_voca
+ // ===========================================================================
+ 
+ static void moss_diarize_dft(const float* in, int N, float* out) {
++    // n_fft is 400, which is not a power of two, so moss_diarize_fft() recurses
++    // 400 -> 200 -> 100 -> 50 and then falls through to this O(N^2) DFT with
++    // N == 25 for each of the 16 leaves. The original inner loop evaluated
++    // std::cos/std::sin per (k, n) pair, i.e. 16 * 625 * 2 = 20000 transcendental
++    // calls per mel frame, or ~65M for a 30 s chunk.
++    //
++    // The angles only depend on (k, n, N), so they are tabulated once. The
++    // angle expression and the multiply-accumulate order are kept exactly as
++    // before, so every output value is bit-identical to the un-tabulated
++    // version -- this is purely a removal of redundant trig, not a numerical
++    // change.
++    //
++    // Not thread-safe: the cache is a plain static. Mel computation runs on
++    // the calling thread only, same as before.
++    static int cached_N = -1;
++    static std::vector<float> twiddle; // interleaved cos, sin; 2 * N * N
++    if (cached_N != N) {
++        twiddle.resize((size_t)2 * N * N);
++        for (int k = 0; k < N; k++) {
++            for (int n = 0; n < N; n++) {
++                float ang = -2.0f * (float)M_PI * (float)k * (float)n / (float)N;
++                twiddle[2 * ((size_t)k * N + n)] = std::cos(ang);
++                twiddle[2 * ((size_t)k * N + n) + 1] = std::sin(ang);
++            }
++        }
++        cached_N = N;
++    }
++
+     for (int k = 0; k < N; k++) {
+         float re = 0.0f, im = 0.0f;
++        const float* row = twiddle.data() + 2 * (size_t)k * N;
+         for (int n = 0; n < N; n++) {
+-            float ang = -2.0f * (float)M_PI * (float)k * (float)n / (float)N;
+-            re += in[n] * std::cos(ang);
+-            im += in[n] * std::sin(ang);
++            re += in[n] * row[2 * n];
++            im += in[n] * row[2 * n + 1];
+         }
+         out[2 * k] = re;
+         out[2 * k + 1] = im;
+@@ -667,26 +695,45 @@ static float* moss_diarize_run_encoder_chunk(moss_diarize_context* ctx, const fl
+     const int d = (int)ctx->model.hparams.enc_d_model;
+     const int T_enc = (T_mel - 1) / 2 + 1;
+ 
+-    ggml_cgraph* gf = moss_diarize_build_encoder_graph(ctx, T_mel);
+-    ggml_backend_sched_reset(ctx->sched);
+-    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
+-        fprintf(stderr, "moss_diarize: encoder alloc failed\n");
+-        return nullptr;
++    // The outer "encoder" bench stage covers mel + graph build + HTP compute +
++    // host<->device copies. On device it measured 22-36 s while the HTP
++    // single-op profile for the whole run only added up to ~13.8 s, so a large
++    // share is not HTP math. These sub-stages split it (only printed when
++    // CRISPASR_MOSS_DIARIZE_BENCH=1; no effect on the computation itself).
++    ggml_cgraph* gf = nullptr;
++    {
++        moss_diarize_bench_stage _b("enc_graph");
++        gf = moss_diarize_build_encoder_graph(ctx, T_mel);
++        ggml_backend_sched_reset(ctx->sched);
++        if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
++            fprintf(stderr, "moss_diarize: encoder alloc failed\n");
++            return nullptr;
++        }
+     }
+ 
+     // MelsTime layout mel[f*T+t] IS ggml ne=(T, IC) order: IC groups at stride T,
+     // T values contiguous within each IC — the correct Conv1d input layout.
+     // No transposition needed.
+     ggml_tensor* mel_in = ggml_graph_get_tensor(gf, "mel_input");
+-    ggml_backend_tensor_set(mel_in, mel_melstime, 0, (size_t)n_mels * T_mel * sizeof(float));
++    {
++        moss_diarize_bench_stage _b("enc_io_set");
++        ggml_backend_tensor_set(mel_in, mel_melstime, 0, (size_t)n_mels * T_mel * sizeof(float));
++    }
+ 
+-    if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
+-        fprintf(stderr, "moss_diarize: encoder compute failed\n");
+-        return nullptr;
++    {
++        moss_diarize_bench_stage _b("enc_compute");
++        if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
++            fprintf(stderr, "moss_diarize: encoder compute failed\n");
++            return nullptr;
++        }
+     }
++
+     ggml_tensor* eo = ggml_graph_get_tensor(gf, "encoder_output");
+     float* result = (float*)malloc((size_t)d * T_enc * sizeof(float));
+-    ggml_backend_tensor_get(eo, result, 0, (size_t)d * T_enc * sizeof(float));
++    {
++        moss_diarize_bench_stage _b("enc_io_get");
++        ggml_backend_tensor_get(eo, result, 0, (size_t)d * T_enc * sizeof(float));
++    }
+ 
+     // CRISPASR_MOSS_DIARIZE_DUMP_CONV=1: dump per-stage conv intermediates to stderr
+     {
+@@ -768,7 +815,11 @@ extern "C" float* moss_diarize_run_encoder(struct moss_diarize_context* ctx, con
+ 
+         // Compute mel for this 30s chunk
+         int mel_n = 0, mel_T = 0;
+-        float* mel = moss_diarize_compute_mel(ctx, chunk_pcm.data(), chunk_samples, &mel_n, &mel_T);
++        float* mel = nullptr;
++        {
++            moss_diarize_bench_stage _b("mel");
++            mel = moss_diarize_compute_mel(ctx, chunk_pcm.data(), chunk_samples, &mel_n, &mel_T);
++        }
+         if (!mel)
+             return nullptr;
+ 

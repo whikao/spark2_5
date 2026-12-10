@@ -183,6 +183,29 @@ jobs:
           ! grep -q 'attn_p.gqa_mode = core_attn::GQA_MANUAL_CONT' src/moss_transcribe_diarize.cpp
           echo "moss-diarize GQA patch applied on crispasr $(git rev-parse --short HEAD)"
 
+      - name: Apply moss-diarize encoder bench split patch
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/moss-diarize-enc-bench.patch"
+          PATCH=/tmp/moss-diarize-enc-bench.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          # 只加 bench 子阶段（mel / enc_graph / enc_io_set / enc_compute /
+          # enc_io_get）并把 O(N^2) DFT 的逐点 cos/sin 换成 twiddle 表。
+          # 不改任何计算逻辑，默认行为不变；bench 只在
+          # CRISPASR_MOSS_DIARIZE_BENCH=1 时打印。
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'moss_diarize_bench_stage _b("mel")' src/moss_transcribe_diarize.cpp
+          grep -q 'moss_diarize_bench_stage _b("enc_graph")' src/moss_transcribe_diarize.cpp
+          grep -q 'moss_diarize_bench_stage _b("enc_io_set")' src/moss_transcribe_diarize.cpp
+          grep -q 'moss_diarize_bench_stage _b("enc_compute")' src/moss_transcribe_diarize.cpp
+          grep -q 'moss_diarize_bench_stage _b("enc_io_get")' src/moss_transcribe_diarize.cpp
+          grep -q 'static std::vector<float> twiddle' src/moss_transcribe_diarize.cpp
+          echo "moss-diarize enc bench patch applied on crispasr $(git rev-parse --short HEAD)"
+
       - name: Record upstream commits
         run: |
           echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
@@ -262,6 +285,7 @@ jobs:
                 printf "  fallback path: src/qwen3_asr.cpp (only if crisp_audio fails to load)\n"
                 printf "  moss-diarize:  src/moss_transcribe_diarize.cpp (conv_1d stem -> CONV_2D)\n"
                 printf "  moss gqa:      src/moss_transcribe_diarize.cpp (GQA_NATIVE default)\n"
+                printf "  moss bench:    src/moss_transcribe_diarize.cpp (encoder 子阶段 + twiddle DFT)\n"
                 printf "gqa_native:      ${{ inputs.apply_gqa == '1' && 'on' || 'off' }}\n"
                 printf "\n默认行为不变（未设 env = IM2COL+MUL_MAT）。\n"
                 printf "\nqwen3-asr 启用隐式 GEMM（实测 30s -28%%, 120s -26%%, 文本 md5 一致）:\n"
@@ -271,6 +295,11 @@ jobs:
                 printf "\nmoss-diarize 启用（conv_1d stem -> CONV_2D，KH=IH=1）:\n"
                 printf "  CRISPASR_MOSS_CONV_DIRECT=1 ../bin/crispasr --backend moss-diarize ...\n"
                 printf "  取值: 1=两个 conv 全走  2=只 conv2  3=只 conv1\n"
+                printf "\nmoss-diarize LLM GQA（默认 GQA_NATIVE，实测 LLM 段 -45%%, 墙钟 -22%%）:\n"
+                printf "  CRISPASR_MOSS_GQA_MODE=manual_cont 可退回旧图对照\n"
+                printf "\nmoss-diarize 阶段计时（打印 total/encoder/adaptor + encoder 子阶段）:\n"
+                printf "  CRISPASR_MOSS_DIARIZE_BENCH=1 ../bin/crispasr --backend moss-diarize ...\n"
+                printf "  子阶段: mel / enc_graph / enc_io_set / enc_compute / enc_io_get\n"
                 printf "\n数值注意: CONV_2D 走 HMX fp16 tile 累加，与 IM2COL+MUL_MAT 的 F32 路径\n"
                 printf "不逐位相同，输出文本可能有个别字差异。\n"
               } > pkg/BUILD_INFO.txt
