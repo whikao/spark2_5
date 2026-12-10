@@ -32,6 +32,10 @@ on:
         description: "CrispASR commit / tag / branch"
         required: false
         default: "b00737b6c43b1fae03f6b71915219cd6f9fdee08"
+      apply_gqa:
+        description: "同时应用 GQA_NATIVE 补丁（1=开，与 gqafix 基准对齐）"
+        required: false
+        default: "1"
       dump_on_fail:
         description: "失败时打印构建日志（1=开）"
         required: false
@@ -57,6 +61,40 @@ jobs:
           ref: ${{ inputs.crispasr_ref }}
           submodules: recursive
           fetch-depth: 1
+
+      - name: Apply Hexagon dcache line-granularity fix
+        run: |
+          set -euo pipefail
+          # 必须带这个补丁：不带的话 libggml-htp-v81.so 与未打补丁的原始构建
+          # 逐字节相同（md5 594601a643491fdb0e6d034dace8e246），在 SM8850/HTP v81
+          # 上会复现 cache line 错位导致的乱码。
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/hexagon-dcache-line64.patch"
+          PATCH=/tmp/hexagon-dcache-line64.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -8 "$PATCH"
+          git -C ggml apply --verbose "$PATCH"
+          git -C ggml diff --stat
+          grep -q 'const uint32_t line = 64;' ggml/src/ggml-hexagon/htp/hex-utils.h
+          ! grep -q 'i += HEX_L2_LINE_SIZE' ggml/src/ggml-hexagon/htp/hex-utils.h
+          echo "dcache patch applied on ggml $(git -C ggml rev-parse --short HEAD)"
+
+      - name: Apply Qwen3-ASR GQA_NATIVE patch (optional)
+        if: inputs.apply_gqa == '1'
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/qwen3-asr-gqa-native.patch"
+          PATCH=/tmp/qwen3-asr-gqa-native.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'return core_attn::GQA_NATIVE;' src/qwen3_asr.cpp
+          grep -q 'CRISPASR_QWEN3_ASR_GQA_MODE' src/qwen3_asr.cpp
+          ! grep -q 'gqa_mode*/ core_attn::GQA_MANUAL_CONT,' src/qwen3_asr.cpp
+          echo "gqa patch applied on crispasr $(git rev-parse --short HEAD)"
 
       - name: Apply audio conv2d-direct lowering
         run: |
@@ -150,7 +188,8 @@ jobs:
                 printf "crispasr commit: %s\n" "$CRISPASR_SHA"
                 printf "ggml commit:     %s\n" "$GGML_SHA"
                 printf "GGML_HEXAGON:    ON\n"
-                printf "patch:           audio conv -> ggml_conv_2d_direct (GGML_OP_CONV_2D)\n"
+                printf "patch:           hexagon dcache line64 + audio conv -> ggml_conv_2d_direct\n"
+                printf "gqa_native:      ${{ inputs.apply_gqa == '1' && 'on' || 'off' }}\n"
                 printf "\n默认行为不变（未设 CRISPASR_QWEN3_ASR_CONV_DIRECT = IM2COL+MUL_MAT）。\n"
                 printf "启用隐式 GEMM（去掉 im2col 中间张量，fp16 tile 累加）:\n"
                 printf "  cd lib && LD_LIBRARY_PATH=\$PWD:/vendor/lib64:/vendor/lib ADSP_LIBRARY_PATH=\$PWD \\\n"
