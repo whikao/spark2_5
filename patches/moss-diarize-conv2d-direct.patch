@@ -1,0 +1,74 @@
+diff --git a/src/moss_transcribe_diarize.cpp b/src/moss_transcribe_diarize.cpp
+index 11d694ab..4340f3fc 100644
+--- a/src/moss_transcribe_diarize.cpp
++++ b/src/moss_transcribe_diarize.cpp
+@@ -561,8 +561,59 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx,
+         ggml_build_forward_expand(gf, mel_snap);
+     }
+ 
++    // --- conv lowering ------------------------------------------------------
++    // ggml_conv_1d() lowers to IM2COL + MUL_MAT: it materialises an
++    // [N, OL, IC*K] intermediate in DDR and then runs a separate MUL_MAT over
++    // it. Here conv1 is IC=80, K=3 -> 240 wide; conv2 is IC=1024, K=3 -> 3072.
++    //
++    // ggml_conv_2d_direct() emits GGML_OP_CONV_2D instead, which the Hexagon
++    // backend runs as an implicit GEMM over sliding windows (htp-kparams.cpp
++    // htp_kparams_conv2d_win / _tiled) with no im2col intermediate at all.
++    //
++    // A 1-D conv is a 2-D conv with KH == IH == 1, so both convs can be
++    // expressed as CONV_2D by reshaping kernel [K, IC, OC] -> [K, 1, IC, OC]
++    // and input [IL, IC, N] -> [IL, 1, IC, N]. The output [OL, 1, OC, N] is
++    // reshaped back to [OL, OC, N], which is the exact layout ggml_conv_1d()
++    // returns, so every downstream node (bias add, gelu, reshape, transpose)
++    // is untouched. The reshapes are views: no extra compute nodes.
++    //
++    // Numerics are NOT bit-identical: the CONV_2D HMX kernels accumulate in
++    // fp16 tiles, while IM2COL+MUL_MAT stays F32.
++    //
++    // Env gate (default OFF = unchanged IM2COL+MUL_MAT):
++    //   unset / "0"  IM2COL + MUL_MAT
++    //   "1"          CONV_2D for both convs
++    //   "2"          CONV_2D for conv2 only
++    //   "3"          CONV_2D for conv1 only
++    const int conv_direct_mode = []() {
++        const char* e = std::getenv("CRISPASR_MOSS_CONV_DIRECT");
++        if (!e || !*e) {
++            return 0;
++        }
++        const int v = std::atoi(e);
++        return (v >= 0 && v <= 3) ? v : 0;
++    }();
++
++    auto conv1d = [&](ggml_tensor* w, ggml_tensor* in, int s, int p, int d, int which) {
++        const bool direct = (conv_direct_mode == 1) ||
++                            (conv_direct_mode == 2 && which == 2) ||
++                            (conv_direct_mode == 3 && which == 1);
++        if (!direct) {
++            return ggml_conv_1d(ctx0, w, in, s, p, d);
++        }
++        // The HTP conv2d solver only accepts F16 or F32 kernels; cast anything
++        // else (e.g. BF16) so the op stays claimable.
++        ggml_tensor* wk = (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16)
++                              ? w
++                              : ggml_cast(ctx0, w, GGML_TYPE_F32);
++        ggml_tensor* w4 = ggml_reshape_4d(ctx0, wk, wk->ne[0], 1, wk->ne[1], wk->ne[2]);
++        ggml_tensor* x4 = ggml_reshape_4d(ctx0, in, in->ne[0], 1, in->ne[1], in->ne[2]);
++        ggml_tensor* y4 = ggml_conv_2d_direct(ctx0, w4, x4, s, 1, p, 0, d, 1);
++        return ggml_reshape_3d(ctx0, y4, y4->ne[0], y4->ne[2], y4->ne[3]);
++    };
++
+     // conv1: k=3, s=1, p=1 → same length
+-    ggml_tensor* x = ggml_conv_1d(ctx0, enc.conv1_w, mel_in, 1, 1, 1);
++    ggml_tensor* x = conv1d(enc.conv1_w, mel_in, 1, 1, 1, 1);
+ 
+     if (dump_conv) {
+         ggml_tensor* snap = ggml_cont(ctx0, x);
+@@ -582,7 +633,7 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx,
+     }
+ 
+     // conv2: k=3, s=2, p=1 → T_enc = T_mel/2
+-    x = ggml_conv_1d(ctx0, enc.conv2_w, x, 2, 1, 1);
++    x = conv1d(enc.conv2_w, x, 2, 1, 1, 2);
+     x = ggml_add(ctx0, x, bias_1d(enc.conv2_b));
+     x = ggml_gelu_erf(ctx0, x);
+ 

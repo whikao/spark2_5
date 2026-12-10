@@ -145,6 +145,25 @@ jobs:
           grep -q 'ggml_conv_2d_direct(c0, w, x, 2, 2, 1, 1, 1, 1)' src/qwen3_asr.cpp
           echo "patch applied on crispasr $(git rev-parse --short HEAD)"
 
+      - name: Apply moss-diarize conv2d-direct lowering (conv_1d stem)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/moss-diarize-conv2d-direct.patch"
+          PATCH=/tmp/moss-diarize-conv2d-direct.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          # moss-diarize 用的是 ggml_conv_1d（Whisper 风格 Conv1d stem），
+          # 补丁把它表达成 KH == IH == 1 的 CONV_2D，输出 layout 不变。
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_MOSS_CONV_DIRECT' src/moss_transcribe_diarize.cpp
+          grep -q 'ggml_conv_2d_direct(ctx0, w4, x4, s, 1, p, 0, d, 1)' src/moss_transcribe_diarize.cpp
+          test "$(grep -c 'conv1d(enc.conv' src/moss_transcribe_diarize.cpp)" = "2"
+          ! grep -q 'ggml_conv_1d(ctx0, enc.conv' src/moss_transcribe_diarize.cpp
+          echo "moss-diarize conv patch applied on crispasr $(git rev-parse --short HEAD)"
+
       - name: Record upstream commits
         run: |
           echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
@@ -219,18 +238,19 @@ jobs:
                 printf "crispasr commit: %s\n" "$CRISPASR_SHA"
                 printf "ggml commit:     %s\n" "$GGML_SHA"
                 printf "GGML_HEXAGON:    ON\n"
-                printf "patch:           hexagon dcache line64 + audio conv -> ggml_conv_2d_direct\n"
+                printf "patch:           hexagon dcache line64 + conv -> ggml_conv_2d_direct\n"
                 printf "  live path:     crisp_audio/src/audio_tower.cpp (build_graph_qwen_omni)\n"
                 printf "  fallback path: src/qwen3_asr.cpp (only if crisp_audio fails to load)\n"
+                printf "  moss-diarize:  src/moss_transcribe_diarize.cpp (conv_1d stem -> CONV_2D)\n"
                 printf "gqa_native:      ${{ inputs.apply_gqa == '1' && 'on' || 'off' }}\n"
-                printf "\n默认行为不变（未设 CRISP_AUDIO_CONV_DIRECT = IM2COL+MUL_MAT）。\n"
-                printf "启用隐式 GEMM（去掉 im2col 中间张量，fp16 tile 累加）:\n"
-                printf "  cd lib && LD_LIBRARY_PATH=\$PWD:/vendor/lib64:/vendor/lib ADSP_LIBRARY_PATH=\$PWD \\\n"
-                printf "    CRISP_AUDIO_CONV_DIRECT=1 \\\n"
-                printf "    ../bin/crispasr --backend qwen3 -m /sdcard/gguf/qwen3-asr-1.7b-q8_0.gguf \\\n"
-                printf "    -f /sdcard/120s.wav -t 5 -l en\n"
-                printf "\n取值: 1=三个 conv 全走 CONV_2D  2=只 conv2/conv3  3=只 conv1\n"
-                printf "别名: CRISPASR_QWEN3_ASR_CONV_DIRECT 等价\n"
+                printf "\n默认行为不变（未设 env = IM2COL+MUL_MAT）。\n"
+                printf "\nqwen3-asr 启用隐式 GEMM（实测 30s -28%%, 120s -26%%, 文本 md5 一致）:\n"
+                printf "  CRISP_AUDIO_CONV_DIRECT=1 ../bin/crispasr --backend qwen3 ...\n"
+                printf "  取值: 1=三个 conv 全走  2=只 conv2/conv3  3=只 conv1\n"
+                printf "  别名 CRISPASR_QWEN3_ASR_CONV_DIRECT 等价\n"
+                printf "\nmoss-diarize 启用（conv_1d stem -> CONV_2D，KH=IH=1）:\n"
+                printf "  CRISPASR_MOSS_CONV_DIRECT=1 ../bin/crispasr --backend moss-diarize ...\n"
+                printf "  取值: 1=两个 conv 全走  2=只 conv2  3=只 conv1\n"
                 printf "\n数值注意: CONV_2D 走 HMX fp16 tile 累加，与 IM2COL+MUL_MAT 的 F32 路径\n"
                 printf "不逐位相同，输出文本可能有个别字差异。\n"
               } > pkg/BUILD_INFO.txt
