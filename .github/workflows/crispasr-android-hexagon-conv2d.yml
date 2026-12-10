@@ -231,9 +231,6 @@ jobs:
                 printf "    -f /sdcard/120s.wav -t 5 -l en\n"
                 printf "\n取值: 1=三个 conv 全走 CONV_2D  2=只 conv2/conv3  3=只 conv1\n"
                 printf "别名: CRISPASR_QWEN3_ASR_CONV_DIRECT 等价\n"
-                printf "\n验证是否真的走了 CONV_2D（应为 CONV_2D 3 / IM2COL 0）:\n"
-                printf "  GGML_HEXAGON_PROFILE=1 CRISP_AUDIO_CONV_DIRECT=1 ../bin/crispasr ... 2> /sdcard/p.log\n"
-                printf "  grep -c 'profile-op CONV_2D' /sdcard/p.log; grep -c 'profile-op IM2COL' /sdcard/p.log\n"
                 printf "\n数值注意: CONV_2D 走 HMX fp16 tile 累加，与 IM2COL+MUL_MAT 的 F32 路径\n"
                 printf "不逐位相同，输出文本可能有个别字差异。\n"
               } > pkg/BUILD_INFO.txt
