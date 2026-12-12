@@ -13,6 +13,11 @@ on:
         required: false
         default: true
         type: boolean
+      apply_view_inplace_fix:
+        description: 'Guard the ggml-alloc view-parent in-place reuse (fixes --no-kv-offload corruption)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -75,6 +80,59 @@ jobs:
           fi
           for marker in 'getenv("LLAMA_MMAP_RANDOM")' 'POSIX_FADV_RANDOM' 'numa || mmap_random'; do
             if ! grep -qF "$marker" src/llama-mmap.cpp; then
+              echo "ERROR: missing marker: $marker"
+              exit 1
+            fi
+            echo "OK marker: $marker"
+          done
+
+      - name: Apply ggml-alloc view-parent in-place guard
+        if: ${{ inputs.apply_view_inplace_fix }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/vi
+          cat > /tmp/vi/b64.txt <<'B64_EOF'
+            LS0tIGEvZ2dtbC9zcmMvZ2dtbC1hbGxvYy5jCisrKyBiL2dnbWwvc3JjL2dnbWwtYWxsb2MuYwpA
+            QCAtMTMsNiArMTMsMTYgQEAKICNkZWZpbmUgTUFYKGEsIGIpICgoYSkgPiAoYikgPyAoYSkgOiAo
+            YikpCiAjZGVmaW5lIE1BWF9GUkVFX0JMT0NLUyAyNTYKIAorLy8gc2FmZXR5IHN3aXRjaDogcmVz
+            dG9yZSB0aGUgcHJlLTg2NmRjNjBhMyBiZWhhdmlvdXIgKG5ldmVyIHJldXNlIGEgdmlldyBwYXJl
+            bnQgaW4gcGxhY2UpCitzdGF0aWMgYm9vbCBnZ21sX2FsbG9jX2Rpc2FibGVfdmlld19pbnBsYWNl
+            KHZvaWQpIHsKKyAgICBzdGF0aWMgaW50IGNhY2hlZCA9IC0xOworICAgIGlmIChjYWNoZWQgPCAw
+            KSB7CisgICAgICAgIGNvbnN0IGNoYXIgKiBlbnYgPSBnZXRlbnYoIkdHTUxfQUxMT0NfRElTQUJM
+            RV9WSUVXX0lOUExBQ0UiKTsKKyAgICAgICAgY2FjaGVkID0gKGVudiAhPSBOVUxMICYmIGVudlsw
+            XSAhPSAnXDAnICYmIHN0cmNtcChlbnYsICIwIikgIT0gMCkgPyAxIDogMDsKKyAgICB9CisgICAg
+            cmV0dXJuIGNhY2hlZCAhPSAwOworfQorCiAvLyNkZWZpbmUgR0dNTF9BTExPQ0FUT1JfREVCVUcK
+            IAogLy8jZGVmaW5lIEFUX1BSSU5URiguLi4pIEdHTUxfTE9HX0RFQlVHKF9fVkFfQVJHU19fKQpA
+            QCAtNjU2LDcgKzY2NiwxMSBAQAogICAgICAgICAgICAgICAgICAgICBpZiAoZ2dtbF9pbXBsX2lz
+            X3ZpZXcocGFyZW50KSkgewogICAgICAgICAgICAgICAgICAgICAgICAgc3RydWN0IGdnbWxfdGVu
+            c29yICogdmlld19zcmMgPSBwYXJlbnQtPnZpZXdfc3JjOwogICAgICAgICAgICAgICAgICAgICAg
+            ICAgc3RydWN0IGhhc2hfbm9kZSAqIHZpZXdfc3JjX2huID0gZ2dtbF9nYWxsb2NyX2hhc2hfZ2V0
+            KGdhbGxvYywgdmlld19zcmMpOwotICAgICAgICAgICAgICAgICAgICAgICAgaWYgKHZpZXdfc3Jj
+            X2huLT5uX3ZpZXdzID09IDEgJiYgdmlld19zcmNfaG4tPm5fY2hpbGRyZW4gPT0gMCAmJiBwYXJl
+            bnQtPnZpZXdfb2ZmcyA9PSAwKSB7CisgICAgICAgICAgICAgICAgICAgICAgICAvLyBvbmx5IHJl
+            dXNlIHRoZSB2aWV3IHNvdXJjZSB3aGVuIGl0IGxpdmVzIGluIHRoZSBidWZmZXIgdGhpcyBub2Rl
+            IGlzIHNjaGVkdWxlZCBvbiwKKyAgICAgICAgICAgICAgICAgICAgICAgIC8vIG90aGVyd2lzZSB0
+            aGUgaW4tcGxhY2Ugd3JpdGUgd291bGQgbGFuZCBpbiBhIGJ1ZmZlciBvd25lZCBieSBhbm90aGVy
+            IGJhY2tlbmQKKyAgICAgICAgICAgICAgICAgICAgICAgIGlmICghZ2dtbF9hbGxvY19kaXNhYmxl
+            X3ZpZXdfaW5wbGFjZSgpICYmCisgICAgICAgICAgICAgICAgICAgICAgICAgICAgdmlld19zcmNf
+            aG4tPm5fdmlld3MgPT0gMSAmJiB2aWV3X3NyY19obi0+bl9jaGlsZHJlbiA9PSAwICYmIHBhcmVu
+            dC0+dmlld19vZmZzID09IDAgJiYKKyAgICAgICAgICAgICAgICAgICAgICAgICAgICB2aWV3X3Ny
+            Y19obi0+YnVmZmVyX2lkID09IGJ1ZmZlcl9pZCkgewogICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgIEFUX1BSSU5URigicmV1c2luZyB2aWV3IHBhcmVudCAlcyAoJXMpIGZvciAlc1xuIiwgcGFy
+            ZW50LT5uYW1lLCB2aWV3X3NyYy0+bmFtZSwgbm9kZS0+bmFtZSk7CiAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgaG4tPmJ1ZmZlcl9pZCA9IHZpZXdfc3JjX2huLT5idWZmZXJfaWQ7CiAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgaG4tPmFkZHIgPSB2aWV3X3NyY19obi0+YWRkcjsK
+          B64_EOF
+          tr -d '[:space:]' < /tmp/vi/b64.txt | base64 -d > /tmp/vi/view-inplace-fix.patch
+          echo "patch bytes: $(wc -c < /tmp/vi/view-inplace-fix.patch)"
+          if git apply --check -p1 /tmp/vi/view-inplace-fix.patch 2>/dev/null; then
+            git apply -p1 /tmp/vi/view-inplace-fix.patch
+          else
+            echo "::warning::view-inplace patch does not apply cleanly, trying 3-way"
+            git apply -3 -p1 /tmp/vi/view-inplace-fix.patch
+          fi
+          for marker in 'ggml_alloc_disable_view_inplace' 'view_src_hn->buffer_id == buffer_id' 'GGML_ALLOC_DISABLE_VIEW_INPLACE'; do
+            if ! grep -qF "$marker" ggml/src/ggml-alloc.c; then
               echo "ERROR: missing marker: $marker"
               exit 1
             fi

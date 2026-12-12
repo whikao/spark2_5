@@ -1,0 +1,32 @@
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -13,6 +13,16 @@
+ #define MAX(a, b) ((a) > (b) ? (a) : (b))
+ #define MAX_FREE_BLOCKS 256
+ 
++// safety switch: restore the pre-866dc60a3 behaviour (never reuse a view parent in place)
++static bool ggml_alloc_disable_view_inplace(void) {
++    static int cached = -1;
++    if (cached < 0) {
++        const char * env = getenv("GGML_ALLOC_DISABLE_VIEW_INPLACE");
++        cached = (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
++    }
++    return cached != 0;
++}
++
+ //#define GGML_ALLOCATOR_DEBUG
+ 
+ //#define AT_PRINTF(...) GGML_LOG_DEBUG(__VA_ARGS__)
+@@ -656,7 +666,11 @@
+                     if (ggml_impl_is_view(parent)) {
+                         struct ggml_tensor * view_src = parent->view_src;
+                         struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+-                        if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && parent->view_offs == 0) {
++                        // only reuse the view source when it lives in the buffer this node is scheduled on,
++                        // otherwise the in-place write would land in a buffer owned by another backend
++                        if (!ggml_alloc_disable_view_inplace() &&
++                            view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && parent->view_offs == 0 &&
++                            view_src_hn->buffer_id == buffer_id) {
+                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
+                             hn->buffer_id = view_src_hn->buffer_id;
+                             hn->addr = view_src_hn->addr;
