@@ -105,6 +105,21 @@ jobs:
           ! grep -q 'gqa_mode\*/ core_attn::GQA_MANUAL_CONT,' src/qwen3_asr.cpp
           echo "gqa patch applied on crispasr $(git rev-parse --short HEAD)"
 
+      - name: Apply MiMo-ASR GQA_NATIVE patch
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/mimo-asr-gqa-native.patch"
+          PATCH=/tmp/mimo-asr-gqa-native.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q "mimo_asr_gqa_mode" src/mimo_asr.cpp
+          grep -q "CRISPASR_MIMO_ASR_GQA_MODE" src/mimo_asr.cpp
+          ! grep -q "gqa_mode\\*/ core_attn::GQA_MANUAL_CONT," src/mimo_asr.cpp
+          echo "mimo gqa patch applied on crispasr $(git rev-parse --short HEAD)"
+
       - name: Apply make_tensor_clean split patch (optional)
         if: inputs.apply_dcache_split == '1'
         run: |

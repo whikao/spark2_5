@@ -1,0 +1,57 @@
+diff --git a/src/mimo_asr.cpp b/src/mimo_asr.cpp
+--- a/src/mimo_asr.cpp
++++ b/src/mimo_asr.cpp
+@@ -767,6 +767,35 @@
+ // less memory pressure on the allocator. `prefill_text_logits_step0` is
+ // the consumed output and is always kept. (~5% win + cleaner alloc per
+ // PLAN #51 perf wave.)
++// GQA mode. GQA_MANUAL_CONT expands the n_kv KV heads into n_q query heads
++// with ggml_repeat_4d + ggml_cont over the WHOLE K/V history, once per layer
++// per decoded token. That is pure data movement (for n_kv=8 / n_q=32 that is
++// a 4x broadcast of the entire history on every token) and it trips the HTP
++// copy kernels: the CONT/REPEAT ops mis-handle permuted views, so the run is
++// only correct with GGML_HEXAGON_OPFILTER="CONT|REPEAT", which in turn pins
++// those ops to CPU and costs most of the throughput.
++//
++// GQA_NATIVE hands the n_kv-head K/V straight to ggml_flash_attn_ext, which
++// does the head grouping internally (G = n_q/n_kv); ggml-hexagon's flash-attn
++// solver reads n_kv_heads from k->ne[2] and sets kparams->G, so the
++// repeat/cont nodes disappear from the graph. If the op is not claimed, CPU
++// flash_attn_ext handles GQA too.
++//
++// Default is GQA_NATIVE; CRISPASR_MIMO_ASR_GQA_MODE restores the old graph
++// without a rebuild (manual_cont / manual_nocont / broadcast).
++static core_attn::GqaMode mimo_asr_gqa_mode() {
++    static const core_attn::GqaMode s_mode = []() {
++        const char* e = crispasr_env::get("CRISPASR_MIMO_ASR_GQA_MODE");
++        if (e && *e) {
++            if (std::strcmp(e, "manual_cont") == 0)   return core_attn::GQA_MANUAL_CONT;
++            if (std::strcmp(e, "manual_nocont") == 0) return core_attn::GQA_MANUAL_NOCONT;
++            if (std::strcmp(e, "broadcast") == 0)     return core_attn::GQA_BROADCAST;
++        }
++        return core_attn::GQA_NATIVE;
++    }();
++    return s_mode;
++}
++
+ static ggml_cgraph* mimo_asr_build_prefill_graph(mimo_asr_context* ctx, int T_groups, int n_past, bool diag_captures) {
+     const auto& hp = ctx->hp;
+     const auto& m = ctx->model;
+@@ -921,7 +950,7 @@
+         /*rope_beta_slow*/ 0.0f,
+         /*attn_scale*/ attn_scale,
+         /*qk_norm_eps*/ eps,
+-        /*gqa_mode*/ core_attn::GQA_MANUAL_CONT,
++        /*gqa_mode*/ mimo_asr_gqa_mode(),
+     };
+ 
+     ggml_tensor* cur = inputs_embeds;
+@@ -1051,7 +1080,7 @@
+         /*rope_beta_slow*/ 0.0f,
+         /*attn_scale*/ attn_scale,
+         /*qk_norm_eps*/ eps,
+-        /*gqa_mode*/ core_attn::GQA_MANUAL_CONT,
++        /*gqa_mode*/ mimo_asr_gqa_mode(),
+     };
+ 
+     // When fixed_kv_len is set, hand `positions` to kv_self_attn as the
