@@ -1,0 +1,44 @@
+diff --git a/src/canary_qwen.cpp b/src/canary_qwen.cpp
+index e7632efc5..096c3750e 100644
+--- a/src/canary_qwen.cpp
++++ b/src/canary_qwen.cpp
+@@ -781,6 +781,30 @@ static ggml_cgraph* canary_qwen_build_graph_llm_kv(canary_qwen_context* ctx, int
+ 
+     ggml_tensor* cur = embeds;
+ 
++    // GQA mode. GQA_MANUAL_CONT (the previous value) expands the n_kv KV heads
++    // into n_q query heads with ggml_repeat_4d + ggml_cont over the WHOLE K/V
++    // history, once per layer per decoded token. Pure data movement: on 120 s
++    // audio the decode is 393 tokens -> 393 * 28 * 2 = 22008 REPEAT ops plus the
++    // matching CONT ops, and it grows as O(Lk) per token.
++    //
++    // GQA_NATIVE hands the n_kv-head K/V straight to ggml_flash_attn_ext, which
++    // does the head grouping internally (G = n_q/n_kv = 2). ggml-hexagon's
++    // flash-attn solver already handles that natively (htp_kparams_solve_flash_attn
++    // sets kparams->G from k->ne[2]; HVX broadcast_rk2/rv2, HMX div_G). If the op
++    // is ever not claimed, CPU flash_attn_ext handles GQA too.
++    //
++    // Default is GQA_NATIVE; CRISPASR_CANARY_QWEN_GQA_MODE restores the old graph
++    // without a rebuild (manual_cont / manual_nocont / broadcast).
++    static const core_attn::GqaMode s_gqa_mode = []() {
++        const char* e = crispasr_env::get("CRISPASR_CANARY_QWEN_GQA_MODE");
++        if (e && *e) {
++            if (std::strcmp(e, "manual_cont") == 0)   return core_attn::GQA_MANUAL_CONT;
++            if (std::strcmp(e, "manual_nocont") == 0) return core_attn::GQA_MANUAL_NOCONT;
++            if (std::strcmp(e, "broadcast") == 0)     return core_attn::GQA_BROADCAST;
++        }
++        return core_attn::GQA_NATIVE;
++    }();
++
+     const core_attn::KvSelfAttnParams kvp = {
+         /*n_heads*/ n_q,
+         /*n_kv_heads*/ n_kv,
+@@ -792,7 +816,7 @@ static ggml_cgraph* canary_qwen_build_graph_llm_kv(canary_qwen_context* ctx, int
+         /*rope_beta_slow*/ 1.0f,
+         /*attn_scale*/ attn_scale,
+         /*qk_norm_eps*/ eps,
+-        /*gqa_mode*/ core_attn::GQA_MANUAL_CONT,
++        /*gqa_mode*/ s_gqa_mode,
+     };
+ 
+     for (uint32_t il = 0; il < hp.llm_n_layers; il++) {
