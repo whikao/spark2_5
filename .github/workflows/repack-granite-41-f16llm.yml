@@ -20,6 +20,7 @@ jobs:
       - name: Check deps
         run: |
           set -euo pipefail
+          python3 -c "import numpy" 2>/dev/null || pip3 install -q numpy
           python3 -c "import numpy; print('numpy', numpy.__version__)"
 
       - name: Download source GGUF
