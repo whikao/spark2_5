@@ -1,0 +1,268 @@
+diff --git a/src/canary_qwen.cpp b/src/canary_qwen.cpp
+--- a/src/canary_qwen.cpp
++++ b/src/canary_qwen.cpp
+@@ -240,6 +240,11 @@
+     int beam_size = 1;
+     // #292: decode cap; forwarded from --max-new-tokens when set, else this default.
+     int max_new_tokens = 256;
++
++    // Cached T=1 LLM decode graph (fixed KV window). Lives inside
++    // compute_meta, so every other graph build (embed / prefill) resets it.
++    ggml_cgraph* cached_step_gf = nullptr;
++    int cached_step_fixed_kv = 0;
+ };
+ 
+ // ===========================================================================
+@@ -583,6 +588,33 @@
+ }
+ 
+ // ===========================================================================
++// Decode fast paths (env-gated, defaults on)
++// ===========================================================================
++static bool cq_env_flag(const char* name, bool def) {
++    const char* s = crispasr_env::get(name);
++    if (!s || !*s)
++        return def;
++    return std::strcmp(s, "0") != 0;
++}
++
++// Fold the token-embedding lookup into the LLM graph (ids -> get_rows -> logits)
++// instead of running a second tiny graph + CPU round-trip per token.
++static const bool cq_fuse_embed = cq_env_flag("CRISPASR_CANARY_QWEN_FUSE_EMBED", true);
++
++// Reuse the T=1 decode graph across steps (fixed KV window bucket + mask).
++static const bool cq_step_cache = cq_env_flag("CRISPASR_CANARY_QWEN_STEP_CACHE", true);
++
++// Skip expf() for logits more than this far below the argmax. exp(-30) = 9.4e-14;
++// even 151936 such terms contribute < 1.5e-8, far below float32 epsilon
++// relative to the dominant 1.0 term, so the F32 softmax sum is unchanged.
++static const float cq_prob_cut = []() {
++    const char* s = crispasr_env::get("CRISPASR_CANARY_QWEN_PROB_CUT");
++    if (!s || !*s)
++        return -30.0f;
++    return (float)std::atof(s);
++}();
++
++// ===========================================================================
+ // Encoder graph (FastConformer — same structure as canary)
+ // ===========================================================================
+ 
+@@ -729,17 +761,37 @@
+         ctx->kv_ctx = nullptr;
+         return false;
+     }
++    // Zero the fresh cache in 1 MB slices (hexagon buffers have no memset_tensor,
++    // so go through set_tensor). The cached-graph path reads a fixed KV window
++    // and masks the unwritten tail; 0 * NaN would poison the attention reduction
++    // if the allocator handed back NaN bit patterns.
++    {
++        static const size_t kSlice = 1u << 20;
++        std::vector<uint8_t> zeros(kSlice, 0);
++        for (ggml_tensor* t : {ctx->kv_k, ctx->kv_v}) {
++            const size_t total = ggml_nbytes(t);
++            for (size_t off = 0; off < total; off += kSlice) {
++                const size_t n = std::min(kSlice, total - off);
++                ggml_backend_tensor_set(t, zeros.data(), off, n);
++            }
++        }
++    }
+     ctx->kv_max_ctx = max_ctx;
+     ctx->kv_n_used = 0;
++    ctx->cached_step_gf = nullptr;
++    ctx->cached_step_fixed_kv = 0;
+     return true;
+ }
+ 
+ static void canary_qwen_kv_reset(canary_qwen_context* ctx) {
+     ctx->kv_n_used = 0;
++    ctx->cached_step_gf = nullptr;
++    ctx->cached_step_fixed_kv = 0;
+ }
+ 
+ static ggml_cgraph* canary_qwen_build_graph_llm_kv(canary_qwen_context* ctx, int n_past, int n_tokens,
+-                                                   bool last_token_only = true) {
++                                                   bool last_token_only = true, bool take_ids = false,
++                                                   int fixed_kv_len = 0) {
+     const auto& m = ctx->model;
+     const auto& hp = m.hparams;
+     const int d = (int)hp.llm_d_model;
+@@ -751,7 +803,7 @@
+     const float theta = hp.llm_rope_theta;
+     const float attn_scale = 1.0f / std::sqrt((float)hd);
+     const int T = n_tokens;
+-    const int Lk = n_past + T;
++    const int Lk = fixed_kv_len > 0 ? fixed_kv_len : (n_past + T);
+ 
+     GGML_ASSERT(ctx->kv_k && ctx->kv_v);
+     GGML_ASSERT(Lk <= ctx->kv_max_ctx);
+@@ -764,16 +816,28 @@
+     ggml_context* ctx0 = ggml_init(ip);
+     ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
+ 
+-    ggml_tensor* embeds = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, T);
+-    ggml_set_name(embeds, "inputs_embeds");
+-    ggml_set_input(embeds);
++    ggml_tensor* embeds = nullptr;
++    if (take_ids) {
++        // Decode step: look the token up inside the graph. ggml_get_rows always
++        // returns F32, matching the old inputs_embeds tensor, so the rest of the
++        // graph is unchanged and the embedding never leaves the backend.
++        GGML_ASSERT(T == 1);
++        ggml_tensor* ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, T);
++        ggml_set_name(ids, "input_ids");
++        ggml_set_input(ids);
++        embeds = ggml_get_rows(ctx0, m.llm.token_embd_w, ids);
++    } else {
++        embeds = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, T);
++        ggml_set_name(embeds, "inputs_embeds");
++        ggml_set_input(embeds);
++    }
+ 
+     ggml_tensor* positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, T);
+     ggml_set_name(positions, "positions");
+     ggml_set_input(positions);
+ 
+     ggml_tensor* causal_mask = nullptr;
+-    if (T > 1) {
++    if (T > 1 || fixed_kv_len > 0) {
+         causal_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, T);
+         ggml_set_name(causal_mask, "causal_mask");
+         ggml_set_input(causal_mask);
+@@ -828,7 +892,8 @@
+ 
+         ggml_tensor* attn = core_attn::kv_self_attn(
+             ctx0, gf, x, b.attn_q_w, b.attn_k_w, b.attn_v_w, b.attn_output_w, b.attn_q_norm_w, b.attn_k_norm_w,
+-            positions, (T == 1) ? nullptr : causal_mask, ctx->kv_k, ctx->kv_v, (int)il, n_past, kvp, nullptr);
++            positions, causal_mask, ctx->kv_k, ctx->kv_v, (int)il, n_past, kvp, /*qkv_w*/ nullptr,
++            /*fixed_kv_len*/ fixed_kv_len, /*kv_indices*/ (fixed_kv_len > 0) ? positions : nullptr);
+         cur = ggml_add(ctx0, residual, attn);
+ 
+         // FFN (SwiGLU)
+@@ -878,6 +943,9 @@
+ 
+ static std::vector<float> canary_qwen_embed_tokens(canary_qwen_context* ctx, const int32_t* ids, int n_tokens) {
+     const int d = (int)ctx->model.hparams.llm_d_model;
++    // This graph is built in ctx->compute_meta, which would overwrite a cached step graph.
++    ctx->cached_step_gf = nullptr;
++    ctx->cached_step_fixed_kv = 0;
+     ggml_cgraph* gf = canary_qwen_build_graph_embed(ctx, n_tokens);
+ 
+     ggml_backend_sched_reset(ctx->sched);
+@@ -900,10 +968,35 @@
+ // ===========================================================================
+ 
+ static std::vector<float> canary_qwen_run_llm_kv_impl(canary_qwen_context* ctx, const float* embeds, int n_tokens,
+-                                                      int n_past) {
++                                                      int n_past, const int32_t* ids = nullptr) {
+     const int d = (int)ctx->model.hparams.llm_d_model;
++    const bool take_ids = ids != nullptr;
+ 
+-    ggml_cgraph* gf = canary_qwen_build_graph_llm_kv(ctx, n_past, n_tokens);
++    ggml_cgraph* gf = nullptr;
++    if (take_ids && cq_step_cache) {
++        // The graph topology normally changes every step because the KV read
++        // view is [hd, n_past + 1, n_kv]. Expose a bucketed fixed window
++        // instead (mask covers the unwritten tail, `positions` doubles as the
++        // set_rows index for the new K/V row), so the same T=1 graph can be
++        // reused for several consecutive steps.
++        const int bucket = 128;
++        const int want = std::min(ctx->kv_max_ctx, ((n_past + 1 + bucket - 1) / bucket) * bucket);
++        if (ctx->cached_step_gf && ctx->cached_step_fixed_kv == want) {
++            gf = ctx->cached_step_gf;
++        } else {
++            ctx->cached_step_gf = nullptr;
++            gf = canary_qwen_build_graph_llm_kv(ctx, /*n_past*/ 0, n_tokens, /*last_token_only*/ true,
++                                                /*take_ids*/ true, /*fixed_kv_len*/ want);
++            ctx->cached_step_gf = gf;
++            ctx->cached_step_fixed_kv = want;
++        }
++    } else {
++        // Prefill (or an uncached step) builds into ctx->compute_meta, which
++        // shares the arena with any cached step graph.
++        ctx->cached_step_gf = nullptr;
++        ctx->cached_step_fixed_kv = 0;
++        gf = canary_qwen_build_graph_llm_kv(ctx, n_past, n_tokens, /*last_token_only*/ true, take_ids, 0);
++    }
+ 
+     ggml_backend_sched_reset(ctx->sched);
+     if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
+@@ -911,8 +1004,13 @@
+         return {};
+     }
+ 
+-    ggml_tensor* emb_t = ggml_graph_get_tensor(gf, "inputs_embeds");
+-    ggml_backend_tensor_set(emb_t, embeds, 0, (size_t)n_tokens * d * sizeof(float));
++    if (take_ids) {
++        ggml_tensor* ids_t = ggml_graph_get_tensor(gf, "input_ids");
++        ggml_backend_tensor_set(ids_t, ids, 0, sizeof(int32_t));
++    } else {
++        ggml_tensor* emb_t = ggml_graph_get_tensor(gf, "inputs_embeds");
++        ggml_backend_tensor_set(emb_t, embeds, 0, (size_t)n_tokens * d * sizeof(float));
++    }
+ 
+     // Positions
+     ggml_tensor* pos_t = ggml_graph_get_tensor(gf, "positions");
+@@ -921,10 +1019,10 @@
+         pos[i] = n_past + i;
+     ggml_backend_tensor_set(pos_t, pos.data(), 0, n_tokens * sizeof(int32_t));
+ 
+-    // Causal mask (prefill only)
++    // Causal mask (prefill, and the fixed-window decode path)
+     ggml_tensor* mask_t = ggml_graph_get_tensor(gf, "causal_mask");
+-    if (mask_t && n_tokens > 1) {
+-        const int Lk = n_past + n_tokens;
++    if (mask_t) {
++        const int Lk = (int)mask_t->ne[0];
+         std::vector<ggml_fp16_t> mask((size_t)Lk * n_tokens);
+         const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
+         const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+@@ -1218,12 +1316,20 @@
+ 
+             // Compute softmax probability for the chosen token. Skip non-finite
+             // logits so a stray Inf/NaN elsewhere in the row can't poison the
+-            // reported confidence of an otherwise-valid argmax.
++            // reported confidence of an otherwise-valid argmax. Terms more than
++            // cq_prob_cut below the max (default 30 nats -> <1e-13 each, <1.5e-8
++            // over the whole 151936-token vocab) are dropped: F32 has no room
++            // for them next to the 1.0 term, so the result is unchanged.
+             float max_logit = best_val;
+             float sum_exp = 0.0f;
+-            for (int v2 = 0; v2 < vocab; v2++)
+-                if (std::isfinite(logits[v2]))
+-                    sum_exp += expf(logits[v2] - max_logit);
++            for (int v2 = 0; v2 < vocab; v2++) {
++                const float lv = logits[v2];
++                if (std::isfinite(lv)) {
++                    const float dl = lv - max_logit;
++                    if (dl > cq_prob_cut)
++                        sum_exp += expf(dl);
++                }
++            }
+             float prob = 1.0f / sum_exp;
+ 
+             if (best_id == eos_id || best_id == endoftext_id)
+@@ -1232,13 +1338,17 @@
+             generated_ids.push_back(best_id);
+             generated_probs.push_back(prob);
+ 
+-            // Embed the generated token
+-            auto tok_embed = canary_qwen_embed_tokens(ctx, &best_id, 1);
+-            if (tok_embed.empty())
+-                break;
+-
+-            // Single-token decode step
+-            logits = canary_qwen_run_llm_kv_impl(ctx, tok_embed.data(), 1, ctx->kv_n_used);
++            // Single-token decode step. With FUSE_EMBED the embedding lookup is
++            // part of the LLM graph (one build/alloc/compute per token instead
++            // of two, and no 8 KB embeds round-trip through the host).
++            if (cq_fuse_embed) {
++                logits = canary_qwen_run_llm_kv_impl(ctx, nullptr, 1, ctx->kv_n_used, &best_id);
++            } else {
++                auto tok_embed = canary_qwen_embed_tokens(ctx, &best_id, 1);
++                if (tok_embed.empty())
++                    break;
++                logits = canary_qwen_run_llm_kv_impl(ctx, tok_embed.data(), 1, ctx->kv_n_used);
++            }
+             ctx->kv_n_used++;
+             if (logits.empty())
+                 break;
