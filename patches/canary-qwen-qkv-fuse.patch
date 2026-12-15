@@ -1,0 +1,145 @@
+diff --git a/src/canary_qwen.cpp b/src/canary_qwen.cpp
+index 48c9b5c..237e774 100644
+--- a/src/canary_qwen.cpp
++++ b/src/canary_qwen.cpp
+@@ -162,6 +162,9 @@ struct cq_llm_block {
+     ggml_tensor* attn_q_w = nullptr;
+     ggml_tensor* attn_k_w = nullptr;
+     ggml_tensor* attn_v_w = nullptr;
++    // Fused [Wq; Wk; Wv] concat (CRISPASR_CANARY_QWEN_FUSED_QKV); when set the
++    // LLM graph does one matmul + view-split instead of three matmuls.
++    ggml_tensor* attn_qkv_w = nullptr;
+     ggml_tensor* attn_output_w = nullptr;
+     ggml_tensor* attn_q_norm_w = nullptr;
+     ggml_tensor* attn_k_norm_w = nullptr;
+@@ -197,6 +200,8 @@ struct canary_qwen_model {
+     core_conformer::PwRepackBuf pw_q8;
+     // Fused Q/K/V weight concat for the encoder blocks (CRISPASR_FC_FUSED_QKV)
+     core_conformer::PwRepackBuf qkv_fused;
++    // Fused Q/K/V weight concat for the LLM decode layers (CRISPASR_CANARY_QWEN_FUSED_QKV)
++    core_conformer::PwRepackBuf llm_qkv_fused;
+ 
+     std::map<std::string, ggml_tensor*> tensors;
+ };
+@@ -614,6 +619,96 @@ static const float cq_prob_cut = []() {
+     return (float)std::atof(s);
+ }();
+ 
++// Fuse each LLM layer's Q/K/V projection weights into one [hidden, q_dim+2*kv_dim]
++// tensor so kv_self_attn does a single matmul + view-split. Output rows are the
++// same independent dot products (row-wise quant blocks stay per-row), so the
++// math is unchanged; only the HTP kernel tiling / accumulation order may differ
++// by a last-bit. Default on; "0" falls back to the three-matmul graph.
++static const bool cq_fused_qkv = cq_env_flag("CRISPASR_CANARY_QWEN_FUSED_QKV", true);
++
++static int canary_qwen_fuse_llm_qkv(canary_qwen_model& m, ggml_backend_t backend, const char* tag) {
++    if (!cq_fused_qkv)
++        return 0;
++    auto& blocks = m.llm.blocks;
++    if (blocks.empty())
++        return 0;
++    if (!blocks[0].attn_q_w)
++        return 0;
++    const ggml_type t0 = blocks[0].attn_q_w->type;
++
++    auto eligible = [t0](const cq_llm_block& b) {
++        ggml_tensor *q = b.attn_q_w, *k = b.attn_k_w, *v = b.attn_v_w;
++        if (!q || !k || !v)
++            return false;
++        if (q->type != t0 || k->type != t0 || v->type != t0)
++            return false;
++        if (!ggml_is_contiguous(q) || !ggml_is_contiguous(k) || !ggml_is_contiguous(v))
++            return false;
++        if (ggml_n_dims(q) != 2 || ggml_n_dims(k) != 2 || ggml_n_dims(v) != 2)
++            return false;
++        if (q->ne[0] != k->ne[0] || q->ne[0] != v->ne[0] || q->ne[1] != k->ne[1] || q->ne[1] != v->ne[1])
++            return false;
++        return true;
++    };
++
++    int n = 0;
++    for (const auto& b : blocks)
++        if (eligible(b))
++            n++;
++    if (n == 0)
++        return 0;
++
++    // Verify the logical split the attention code assumes: Q = n_q*hd rows,
++    // K = V = n_kv*hd rows — i.e. [q_dim, kv_dim, kv_dim] in weight-row order.
++    const int q_dim = (int)blocks[0].attn_q_w->ne[1];
++    const int kv_dim = (int)blocks[0].attn_k_w->ne[1];
++    const int expect_q = (int)m.hparams.llm_n_heads * (int)m.hparams.llm_head_dim;
++    const int expect_kv = (int)m.hparams.llm_n_kv_heads * (int)m.hparams.llm_head_dim;
++    if (q_dim != expect_q || kv_dim != expect_kv)
++        return 0;
++
++    ggml_init_params ip = {(size_t)n * ggml_tensor_overhead(), nullptr, true};
++    ggml_context* fctx = ggml_init(ip);
++    if (!fctx)
++        return 0;
++    std::vector<ggml_tensor*> fused(n, nullptr);
++    {
++        int i = 0;
++        for (const auto& b : blocks) {
++            if (!eligible(b))
++                continue;
++            fused[i++] = ggml_new_tensor_2d(fctx, t0, b.attn_q_w->ne[0], q_dim + 2 * kv_dim);
++        }
++    }
++    ggml_backend_buffer_t fbuf = ggml_backend_alloc_ctx_tensors(fctx, backend);
++    if (!fbuf) {
++        ggml_free(fctx);
++        return 0;
++    }
++    m.llm_qkv_fused.ctx = fctx;
++    m.llm_qkv_fused.buf = fbuf;
++
++    std::vector<uint8_t> tmp;
++    int n_fused = 0;
++    int i = 0;
++    for (auto& b : blocks) {
++        if (!eligible(b))
++            continue;
++        ggml_tensor* dst = fused[i++];
++        const size_t qb = ggml_nbytes(b.attn_q_w), kb = ggml_nbytes(b.attn_k_w), vb = ggml_nbytes(b.attn_v_w);
++        tmp.resize(qb + kb + vb);
++        ggml_backend_tensor_get(b.attn_q_w, tmp.data(), 0, qb);
++        ggml_backend_tensor_get(b.attn_k_w, tmp.data() + qb, 0, kb);
++        ggml_backend_tensor_get(b.attn_v_w, tmp.data() + qb + kb, 0, vb);
++        ggml_backend_tensor_set(dst, tmp.data(), 0, tmp.size());
++        b.attn_qkv_w = dst;
++        n_fused++;
++    }
++    fprintf(stderr, "%s: fused Q/K/V for %d LLM layers (%d+%d+%d -> %d rows, type=%s, CRISPASR_CANARY_QWEN_FUSED_QKV)\n",
++            tag, n_fused, q_dim, kv_dim, kv_dim, q_dim + 2 * kv_dim, ggml_type_name(t0));
++    return n_fused;
++}
++
+ // ===========================================================================
+ // Encoder graph (FastConformer — same structure as canary)
+ // ===========================================================================
+@@ -892,7 +987,7 @@ static ggml_cgraph* canary_qwen_build_graph_llm_kv(canary_qwen_context* ctx, int
+ 
+         ggml_tensor* attn = core_attn::kv_self_attn(
+             ctx0, gf, x, b.attn_q_w, b.attn_k_w, b.attn_v_w, b.attn_output_w, b.attn_q_norm_w, b.attn_k_norm_w,
+-            positions, causal_mask, ctx->kv_k, ctx->kv_v, (int)il, n_past, kvp, /*qkv_w*/ nullptr,
++            positions, causal_mask, ctx->kv_k, ctx->kv_v, (int)il, n_past, kvp, /*qkv_w*/ b.attn_qkv_w,
+             /*fixed_kv_len*/ fixed_kv_len, /*kv_indices*/ (fixed_kv_len > 0) ? positions : nullptr);
+         cur = ggml_add(ctx0, residual, attn);
+ 
+@@ -1448,6 +1543,7 @@ extern "C" struct canary_qwen_context* canary_qwen_init_from_file(const char* pa
+         const bool quantized = !m.enc.empty() && m.enc[0].attn_q_w && ggml_is_quantized(m.enc[0].attn_q_w->type);
+         core_conformer::repack_conv_pw_q8(layers, ctx->backend, quantized, m.pw_q8, "canary_qwen");
+         core_conformer::fuse_qkv(layers, ctx->backend, m.qkv_fused, "canary_qwen");
++        canary_qwen_fuse_llm_qkv(m, ctx->backend, "canary_qwen");
+     }
+ 
+     return ctx;
+@@ -1466,6 +1562,7 @@ extern "C" void canary_qwen_free(struct canary_qwen_context* ctx) {
+         ggml_backend_sched_free(ctx->sched);
+     ctx->model.pw_q8.free();
+     ctx->model.qkv_fused.free();
++    ctx->model.llm_qkv_fused.free();
+     if (ctx->model.buf)
+         core_gguf::release_weight_buffer(ctx->model.buf);
+     if (ctx->model.buf_cpu)
