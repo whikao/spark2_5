@@ -369,7 +369,7 @@ jobs:
                 printf "  CRISPASR_GRANITE_BENCH=1 新增 llm_prefill 阶段计时\n"
                 printf "\npatch 10: granite 跨块批量解码（M=4 条 lane 共享一次 LLM 前向）:\n"
                 printf "  默认开启（普通 ASR 贪心路径，4 条切片一批解码）；CRISPASR_GRANITE_BATCH_DECODE=0 关闭（A/B 对照）\n"
-                printf "  每条切片独立 KV 行、独立 prompt 长度；批量日志: 'crispasr: batch processing N slices with batch_size=4'\n"
+                printf "  每条切片独立 KV 行、独立 prompt 长度；批量日志含 batch processing N slices with batch_size=4\n"
                 printf "  仅非 plus 模型 + 非量化 KV + 贪心解码生效，其余自动回退逐条 transcribe\n"
               } > pkg/BUILD_INFO.txt
             '
