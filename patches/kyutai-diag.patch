@@ -1,8 +1,8 @@
 diff --git a/src/kyutai_stt.cpp b/src/kyutai_stt.cpp
-index 24753ed13..aba5fd06d 100644
+index 24753ed13..297806c7e 100644
 --- a/src/kyutai_stt.cpp
 +++ b/src/kyutai_stt.cpp
-@@ -786,6 +786,29 @@ static ggml_tensor* build_mimi_transformer(ggml_context* ctx, const std::vector<
+@@ -786,6 +786,51 @@ static ggml_tensor* build_mimi_transformer(ggml_context* ctx, const std::vector<
  // x: [mimi_dim, T] → integer codes [n_codebooks, T]
  // This requires iterative compute (each codebook depends on residual from previous).
  // Returns the codes as a flat int32 array.
@@ -16,6 +16,28 @@ index 24753ed13..aba5fd06d 100644
 +        return e && e[0] == '1';
 +    }();
 +    return v;
++}
++
++static void kyutai_dump_tensor(const char* tag, ggml_tensor* t) {
++    if (!t || !kyutai_dump_enabled())
++        return;
++    const int64_t n = ggml_nelements(t);
++    std::vector<float> buf((size_t)n);
++    ggml_backend_tensor_get(t, buf.data(), 0, (size_t)n * sizeof(float));
++    uint64_t h = 1469598103934665603ULL;
++    double mx = 0.0, sum_abs = 0.0;
++    for (int64_t i = 0; i < n; i++) {
++        float v = buf[(size_t)i];
++        double a = fabs((double)v);
++        if (a > mx) mx = a;
++        sum_abs += a;
++        int q = (int)lroundf(v * 1000.0f);
++        h ^= (uint64_t)(uint32_t)(q + 0x8000);
++        h *= 1099511628211ULL;
++    }
++    fprintf(stderr, "kyutai_stt: dump %s ne=(%lld,%lld,%lld) hash1000=%016llx maxabs=%.4f meanabs=%.5f first=%.5f %.5f %.5f\n",
++            tag, (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (unsigned long long)h, mx,
++            sum_abs / (double)n, buf[0], buf.size() > 1 ? buf[1] : 0.0f, buf.size() > 2 ? buf[2] : 0.0f);
 +}
 +
 +// CRISPASR_KYUTAI_ENC_CPU=1 runs the whole mimi encoder graph on the CPU
@@ -32,7 +54,7 @@ index 24753ed13..aba5fd06d 100644
  static void rvq_encode_group(kyutai_stt_context* sctx, ggml_tensor* x_projected, const rvq_group& rvq, int n_codebooks,
                               std::vector<std::vector<int32_t>>& out_codes, int T) {
      auto& hp = sctx->model.hp;
-@@ -804,6 +827,16 @@ static void rvq_encode_group(kyutai_stt_context* sctx, ggml_tensor* x_projected,
+@@ -804,6 +849,16 @@ static void rvq_encode_group(kyutai_stt_context* sctx, ggml_tensor* x_projected,
      int cdim = hp.codebook_dim;
      std::vector<float> raw(cdim * T);
      ggml_backend_tensor_get(x_projected, raw.data(), 0, cdim * T * sizeof(float));
@@ -49,7 +71,25 @@ index 24753ed13..aba5fd06d 100644
  
      // Rearrange to frame-major: residual[t * cdim + d]
      std::vector<float> residual(cdim * T);
-@@ -941,6 +974,12 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+@@ -921,11 +976,17 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+ 
+         ggml_tensor* enc = build_seanet_encoder(ctx0, m.seanet, pcm);
+         ggml_set_name(enc, "seanet_out");
++        if (kyutai_dump_enabled())
++            ggml_set_output(enc);
+         enc = build_mimi_transformer(ctx0, m.mimi_layers, enc, hp.mimi_num_heads, hp.mimi_head_dim);
+         ggml_set_name(enc, "enc_transformer_out");
++        if (kyutai_dump_enabled())
++            ggml_set_output(enc);
+         enc = ggml_cont(ctx0, ggml_transpose(ctx0, enc));
+         enc = conv1d_fwd(ctx0, m.downsample, enc, 2);
+         ggml_set_name(enc, "downsampled");
++        if (kyutai_dump_enabled())
++            ggml_set_output(enc);
+         ggml_tensor* proj_first = conv1d_fwd(ctx0, m.rvq_first.input_proj, enc, 1);
+         ggml_set_name(proj_first, "rvq_first_proj");
+         ggml_tensor* proj_rest = conv1d_fwd(ctx0, m.rvq_rest.input_proj, enc, 1);
+@@ -941,6 +1002,12 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
  
      // Allocate and compute
      ggml_backend_sched_reset(sctx->sched);
@@ -62,7 +102,18 @@ index 24753ed13..aba5fd06d 100644
      if (!ggml_backend_sched_alloc_graph(sctx->sched, gf)) {
          fprintf(stderr, "kyutai_stt: failed to alloc mimi encoder graph\n");
          return false;
-@@ -983,6 +1022,23 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+@@ -969,6 +1036,10 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+         return false;
+     }
+ 
++    kyutai_dump_tensor("seanet_out", ggml_graph_get_tensor(gf, "seanet_out"));
++    kyutai_dump_tensor("enc_transformer_out", ggml_graph_get_tensor(gf, "enc_transformer_out"));
++    kyutai_dump_tensor("downsampled", ggml_graph_get_tensor(gf, "downsampled"));
++
+     // Get T_frames from output shape
+     ggml_tensor* proj_first = ggml_graph_get_tensor(gf, "rvq_first_proj");
+     ggml_tensor* proj_rest = ggml_graph_get_tensor(gf, "rvq_rest_proj");
+@@ -983,6 +1054,23 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
      codes.clear();
      rvq_encode_group(sctx, proj_first, m.rvq_first, hp.n_q_semantic, codes, T_frames);
      rvq_encode_group(sctx, proj_rest, m.rvq_rest, hp.n_q_acoustic, codes, T_frames);
