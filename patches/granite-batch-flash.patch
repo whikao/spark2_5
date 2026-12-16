@@ -1,0 +1,180 @@
+--- a/src/granite_speech.cpp
++++ b/src/granite_speech.cpp
+@@ -295,6 +295,7 @@
+     std::vector<uint8_t> cached_batch_meta;
+     int cached_batch_lanes = 0;
+     int cached_batch_lk = 0;
++    int cached_batch_flash = 0;
+     ggml_gallocr_t batch_galloc = nullptr;
+ 
+     // Persistent encoder RPE lookup table on the compute backend (avoids
+@@ -2582,6 +2583,7 @@
+     ctx->cached_batch_gf = nullptr;
+     ctx->cached_batch_lanes = 0;
+     ctx->cached_batch_lk = 0;
++    ctx->cached_batch_flash = 0;
+     ctx->cached_batch_meta.assign(ctx->cached_batch_meta.size(), 0);
+     if (ctx->batch_galloc) {
+         ggml_gallocr_free(ctx->batch_galloc);
+@@ -3369,9 +3371,23 @@
+     return true;
+ }
+ 
+-static ggml_cgraph* granite_build_llm_batched(granite_speech_context* ctx, int M) {
++// Per-lane flash attention in the batched decode graph. ggml_flash_attn_ext
++// on HTP only reads Q.ne[2] (heads) and ignores a batch dimension, so the
++// 4-lane batch cannot be one flash call; we issue one flash per lane against
++// that lane's KV slots. This avoids the dense path's per-layer V^T copy
++// (hd*Lk*n_kv*M F16 = 3.7 MB for Lk=896) and the (Lk, n_q*M) scores/softmax
++// materialisation. CRISPASR_GRANITE_BATCH_FLASH=0 restores the dense path.
++static bool granite_batch_flash_enabled() {
++    if (const char* e = std::getenv("CRISPASR_GRANITE_BATCH_FLASH"))
++        if (e[0] == '0')
++            return false;
++    return true;
++}
++
++static ggml_cgraph* granite_build_llm_batched(granite_speech_context* ctx, int M, bool use_flash) {
+     const int Lk = ctx->kv_max_ctx;
+-    if (ctx->cached_batch_gf && ctx->cached_batch_lanes == M && ctx->cached_batch_lk == Lk)
++    if (ctx->cached_batch_gf && ctx->cached_batch_lanes == M && ctx->cached_batch_lk == Lk &&
++        ctx->cached_batch_flash == (use_flash ? 1 : 0))
+         return ctx->cached_batch_gf;
+     if (ctx->cached_batch_ctx) {
+         ggml_free(ctx->cached_batch_ctx);
+@@ -3407,8 +3423,11 @@
+     ggml_set_name(positions, "positions");
+     ggml_set_input(positions);
+ 
+-    // (Lk, M) f16 mask broadcast across grp*n_kv columns of the 2D scores view.
+-    ggml_tensor* mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, (int64_t)M * n_q);
++    // Flash path: one (Lk, 1) mask column per lane (Lk, M) total.
++    // Dense path: (Lk, M*n_q) f16 mask broadcast across grp*n_kv columns of
++    // the 2D scores view.
++    const int64_t mask_cols = use_flash ? (int64_t)M : (int64_t)M * n_q;
++    ggml_tensor* mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, mask_cols);
+     ggml_set_name(mask, "batch_mask");
+     ggml_set_input(mask);
+ 
+@@ -3478,20 +3497,37 @@
+         ggml_tensor* v_read =
+             ggml_view_4d(ctx0, sr_v, hd, Lk, n_kv, M, ctx->kv_v->nb[1], ctx->kv_v->nb[2], (size_t)n_kv * ctx->kv_v->nb[2], 0);
+ 
+-        // Q heads: n_q = n_kv * grp; reshape to (hd, grp, n_kv, M) with head
+-        // index = kv * grp + j (matches cache slot grouping).
+-        ggml_tensor* Q4 = ggml_reshape_4d(ctx0, Q, hd, grp, n_kv, M);
+-
+-        // scores = K^T Q : (Lk, grp, n_kv, M)
+-        ggml_tensor* scores = ggml_mul_mat(ctx0, k_read, Q4);
+-        ggml_tensor* s2 = ggml_reshape_2d(ctx0, scores, Lk, (int64_t)grp * n_kv * M);
+-        s2 = ggml_soft_max_ext(ctx0, s2, mask, hp.attention_multiplier, 0.0f);
+-        ggml_tensor* scores4 = ggml_reshape_4d(ctx0, s2, Lk, grp, n_kv, M);
+-
+-        ggml_tensor* Vt = ggml_cont(ctx0, ggml_permute(ctx0, v_read, 1, 0, 2, 3)); // (Lk, hd, n_kv, M)
+-        ggml_tensor* attn = ggml_mul_mat(ctx0, Vt, scores4);                       // (hd, grp, n_kv, M)
+-        attn = ggml_cont(ctx0, attn);
+-        attn = ggml_reshape_2d(ctx0, attn, (int64_t)hd * n_q, M);
++        ggml_tensor* attn = nullptr;
++        if (use_flash) {
++            for (int lane = 0; lane < M; lane++) {
++                // Q lane slice (hd, n_q, 1) -> (hd, 1, n_q) [d, q_len, heads]
++                ggml_tensor* Ql = ggml_view_3d(ctx0, Q, hd, n_q, 1, Q->nb[1], Q->nb[2], (size_t)lane * Q->nb[2]);
++                Ql = ggml_cont(ctx0, ggml_permute(ctx0, Ql, 0, 2, 1, 3));
++                // Each lane's n_kv slots are contiguous in the cache's slot axis.
++                const size_t lane_off = (size_t)lane * n_kv * sr_k->nb[2];
++                ggml_tensor* Kl = ggml_view_3d(ctx0, sr_k, hd, Lk, n_kv, sr_k->nb[1], sr_k->nb[2], lane_off);
++                ggml_tensor* Vl = ggml_view_3d(ctx0, sr_v, hd, Lk, n_kv, sr_v->nb[1], sr_v->nb[2], lane_off);
++                ggml_tensor* Ml = ggml_view_2d(ctx0, mask, Lk, 1, mask->nb[1], (size_t)lane * mask->nb[1]);
++                ggml_tensor* Al = ggml_flash_attn_ext(ctx0, Ql, Kl, Vl, Ml, hp.attention_multiplier, 0.0f, 0.0f);
++                Al = ggml_reshape_2d(ctx0, Al, (int64_t)hd * n_q, 1);
++                attn = attn ? ggml_concat(ctx0, attn, Al, 1) : Al;
++            }
++        } else {
++            // Q heads: n_q = n_kv * grp; reshape to (hd, grp, n_kv, M) with head
++            // index = kv * grp + j (matches cache slot grouping).
++            ggml_tensor* Q4 = ggml_reshape_4d(ctx0, Q, hd, grp, n_kv, M);
++
++            // scores = K^T Q : (Lk, grp, n_kv, M)
++            ggml_tensor* scores = ggml_mul_mat(ctx0, k_read, Q4);
++            ggml_tensor* s2 = ggml_reshape_2d(ctx0, scores, Lk, (int64_t)grp * n_kv * M);
++            s2 = ggml_soft_max_ext(ctx0, s2, mask, hp.attention_multiplier, 0.0f);
++            ggml_tensor* scores4 = ggml_reshape_4d(ctx0, s2, Lk, grp, n_kv, M);
++
++            ggml_tensor* Vt = ggml_cont(ctx0, ggml_permute(ctx0, v_read, 1, 0, 2, 3)); // (Lk, hd, n_kv, M)
++            attn = ggml_mul_mat(ctx0, Vt, scores4);                                     // (hd, grp, n_kv, M)
++            attn = ggml_cont(ctx0, attn);
++            attn = ggml_reshape_2d(ctx0, attn, (int64_t)hd * n_q, M);
++        }
+ 
+         ggml_tensor* out = ggml_mul_mat(ctx0, b.attn_out_w, attn);
+         cur = ggml_add(ctx0, residual, ggml_scale(ctx0, out, hp.residual_multiplier));
+@@ -3514,6 +3550,7 @@
+     ctx->cached_batch_gf = gf;
+     ctx->cached_batch_lanes = M;
+     ctx->cached_batch_lk = Lk;
++    ctx->cached_batch_flash = use_flash ? 1 : 0;
+     return gf;
+ }
+ 
+@@ -3531,7 +3568,11 @@
+         if (positions[i] < 0 || positions[i] >= Lk)
+             return nullptr;
+ 
+-    ggml_cgraph* gf = granite_build_llm_batched(ctx, n_lanes);
++    const bool use_flash = granite_batch_flash_enabled();
++    static const bool s_bprof = std::getenv("CRISPASR_GRANITE_BATCH_PROFILE") != nullptr;
++    const auto t_start = std::chrono::steady_clock::now();
++
++    ggml_cgraph* gf = granite_build_llm_batched(ctx, n_lanes, use_flash);
+     const bool use_ga = granite_dec_use_gallocr(ctx);
+     if (use_ga) {
+         if (!ctx->batch_galloc) {
+@@ -3555,15 +3596,16 @@
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "positions"), positions, 0,
+                             (size_t)n_lanes * sizeof(int32_t));
+ 
+-    const int cols = n_lanes * n_q;
++    const int cols = use_flash ? n_lanes : n_lanes * n_q;
+     ctx->dec_mask_buf.assign((size_t)Lk * cols * sizeof(ggml_fp16_t), 0);
+     ggml_fp16_t* pmask = (ggml_fp16_t*)ctx->dec_mask_buf.data();
+     const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+     const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
++    const int heads_per_col = use_flash ? 1 : n_q;
+     for (int lane = 0; lane < n_lanes; lane++) {
+         const int32_t pos = positions[lane];
+-        for (int c = 0; c < n_q; c++) {
+-            const int col = lane * n_q + c;
++        for (int c = 0; c < heads_per_col; c++) {
++            const int col = lane * heads_per_col + c;
+             for (int k = 0; k < Lk; k++)
+                 pmask[(size_t)col * Lk + k] = (k <= pos) ? zero : neg_inf;
+         }
+@@ -3576,6 +3618,7 @@
+     ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "batch_kv_idx"), idx.data(), 0,
+                             idx.size() * sizeof(int32_t));
+ 
++    const auto t_prep = std::chrono::steady_clock::now();
+     const ggml_status st = use_ga ? ggml_backend_graph_compute(ctx->backend, gf)
+                                   : core_sched_prof::compute(ctx->sched, gf, "granite-speech");
+     if (st != GGML_STATUS_SUCCESS)
+@@ -3585,6 +3628,20 @@
+     if (!result)
+         return nullptr;
+     ggml_backend_tensor_get(logits_t, result, 0, (size_t)vocab * n_lanes * sizeof(float));
++    if (s_bprof) {
++        const auto t_end = std::chrono::steady_clock::now();
++        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
++        static double acc_prep = 0, acc_comp = 0, acc_out = 0;
++        static int cnt = 0;
++        cnt++;
++        acc_prep += ms(t_start, t_prep);
++        acc_comp += ms(t_prep, t_end);
++        // host_out is folded into comp above only for upload time; logits fetch is included here
++        acc_out += 0.0;
++        if (cnt % 20 == 0)
++            fprintf(stderr, "granite_speech: batch-profile M=%d steps=%d host_prep=%.2fms compute=%.2fms\n", n_lanes, cnt,
++                    acc_prep / cnt, acc_comp / cnt);
++    }
+     if (out_vocab_size)
+         *out_vocab_size = vocab;
+     return result;
