@@ -1,0 +1,152 @@
+--- a/src/granite_speech.cpp
++++ b/src/granite_speech.cpp
+@@ -304,6 +304,15 @@
+     ggml_tensor* enc_rpe_t = nullptr;
+     int enc_rpe_layers = 0;
+ 
++    // Encoder pointwise-conv (1x1 conv_up / conv_down) weights repacked as
++    // 2D F16 tensors so HTP can tiled/HMX them. GGUF stores them as
++    // (1, in, out) F32; the graph reshape view is never tileable, so the
++    // matmuls ran on the slow non-tiled HVX path. Empty when disabled.
++    ggml_context* enc_convw_ctx = nullptr;
++    ggml_backend_buffer_t enc_convw_buf = nullptr;
++    std::vector<ggml_tensor*> enc_conv_up_w;
++    std::vector<ggml_tensor*> enc_conv_down_w;
++
+     // Cached batched (multi-lane) prefill graph, keyed on (lanes, P, Lk).
+     ggml_cgraph* cached_pbatch_gf = nullptr;
+     ggml_context* cached_pbatch_ctx = nullptr;
+@@ -738,6 +747,89 @@
+     return out_arr;
+ }
+ 
++// Repack encoder 1x1-conv weights (stored as (1, in, out) F32) into 2D
++// (in, out) F16 tensors in their own backend buffer. 2D F16 weights are
++// tileable by ggml-hexagon (tiled F16 + HMX), whereas the 3D weight view used
++// by the graph is not. Runtime cost: one-time load; ~12 MB per encoder layer
++// (192 MB total for 16 layers) extra. CRISPASR_GRANITE_ENC_CONV_W2=0 disables.
++static void granite_enc_prepare_conv_weights(granite_speech_context* ctx, int verbosity) {
++    const int n_layers = (int)ctx->model.hparams.enc_n_layers;
++    ctx->enc_conv_up_w.assign(n_layers, nullptr);
++    ctx->enc_conv_down_w.assign(n_layers, nullptr);
++
++    bool enabled = true;
++    if (const char* e = std::getenv("CRISPASR_GRANITE_ENC_CONV_W2"))
++        if (e[0] == '0')
++            enabled = false;
++    if (!enabled || !ctx->backend || core_cpu_backend::is_cpu(ctx->backend))
++        return;
++
++    struct Ent {
++        int il;
++        bool up;
++        int in_ch;
++        int out_ch;
++    };
++    std::vector<Ent> ents;
++    for (int il = 0; il < n_layers; il++) {
++        const auto& b = ctx->model.encoder.blocks[il];
++        auto check = [&](ggml_tensor* w, bool up) {
++            if (!w || w->type != GGML_TYPE_F32)
++                return;
++            if (w->ne[0] == 1 && w->ne[3] == 1 && w->ne[1] > 1 && w->ne[2] > 1)
++                ents.push_back({il, up, (int)w->ne[1], (int)w->ne[2]});
++        };
++        check(b.conv_up_w, true);
++        check(b.conv_down_w, false);
++    }
++    if (ents.empty())
++        return;
++
++    ggml_init_params ip = {ggml_tensor_overhead() * (ents.size() + 16), nullptr, true};
++    ggml_context* wctx = ggml_init(ip);
++    if (!wctx)
++        return;
++    std::vector<ggml_tensor*> ts;
++    ts.reserve(ents.size());
++    for (size_t k = 0; k < ents.size(); k++) {
++        ggml_tensor* t = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, ents[k].in_ch, ents[k].out_ch);
++        ggml_format_name(t, "enc.conv_%s_w2.%d", ents[k].up ? "up" : "down", ents[k].il);
++        ts.push_back(t);
++    }
++    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, ctx->backend);
++    if (!wbuf) {
++        fprintf(stderr, "granite_speech: encoder conv weight repack alloc failed\n");
++        ggml_free(wctx);
++        return;
++    }
++    int done = 0;
++    for (size_t k = 0; k < ents.size(); k++) {
++        const auto& e = ents[k];
++        auto& b = ctx->model.encoder.blocks[e.il];
++        ggml_tensor* src = e.up ? b.conv_up_w : b.conv_down_w;
++        const size_t n = (size_t)e.in_ch * (size_t)e.out_ch;
++        if (ggml_nelements(src) != (int64_t)n) {
++            ts[k] = nullptr;
++            continue;
++        }
++        std::vector<float> tmp(n);
++        ggml_backend_tensor_get(src, tmp.data(), 0, n * sizeof(float));
++        std::vector<ggml_fp16_t> h(n);
++        ggml_fp32_to_fp16_row(tmp.data(), h.data(), (int)n);
++        ggml_backend_tensor_set(ts[k], h.data(), 0, n * sizeof(ggml_fp16_t));
++        if (e.up)
++            ctx->enc_conv_up_w[e.il] = ts[k];
++        else
++            ctx->enc_conv_down_w[e.il] = ts[k];
++        done++;
++    }
++    ctx->enc_convw_ctx = wctx;
++    ctx->enc_convw_buf = wbuf;
++    if (verbosity >= 1)
++        fprintf(stderr, "granite_speech: encoder conv weights repacked to 2D F16: %d tensors (%d layers)\n", done,
++                n_layers);
++}
++
+ extern "C" struct granite_speech_context* granite_speech_init_from_file(const char* path,
+                                                                         struct granite_speech_context_params params) {
+     auto* ctx = new granite_speech_context();
+@@ -863,6 +955,8 @@
+             fprintf(stderr, "granite_speech: BN folded for %d encoder layers\n", folded);
+     }
+ 
++    granite_enc_prepare_conv_weights(ctx, params.verbosity);
++
+     // Precompute Shaw RPE lookup table per layer (built via
+     // core_conformer_ibm::build_shaw_rpe_lookup; shared with granite_nle).
+     // granite-speech-4.1-2b stores DIFFERENT attn_rel_pos.weight per encoder
+@@ -936,6 +1030,10 @@
+         ggml_backend_buffer_free(ctx->enc_rpe_buf);
+     if (ctx->enc_rpe_ctx)
+         ggml_free(ctx->enc_rpe_ctx);
++    if (ctx->enc_convw_buf)
++        ggml_backend_buffer_free(ctx->enc_convw_buf);
++    if (ctx->enc_convw_ctx)
++        ggml_free(ctx->enc_convw_ctx);
+     if (ctx->sched)
+         ggml_backend_sched_free(ctx->sched);
+     if (ctx->kv_buf)
+@@ -1411,7 +1509,10 @@
+                 // conv_up_w ne=(1, 1024, 4096) — 1×1 conv, reshape to (1024, 4096) for matmul
+                 int in_ch = (int)b.conv_up_w->ne[1];
+                 int out_ch = (int)b.conv_up_w->ne[2];
+-                x = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, b.conv_up_w, in_ch, out_ch), x);
++                ggml_tensor* w = (ctx->enc_conv_up_w.size() > (size_t)il && ctx->enc_conv_up_w[il])
++                                     ? ctx->enc_conv_up_w[il]
++                                     : ggml_reshape_2d(ctx0, b.conv_up_w, in_ch, out_ch);
++                x = ggml_mul_mat(ctx0, w, x);
+                 if (b.conv_up_b)
+                     x = ggml_add(ctx0, x, b.conv_up_b);
+             }
+@@ -1473,7 +1574,10 @@
+             if (b.conv_down_w) {
+                 int in_ch = (int)b.conv_down_w->ne[1];
+                 int out_ch = (int)b.conv_down_w->ne[2];
+-                x = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, b.conv_down_w, in_ch, out_ch), x);
++                ggml_tensor* w = (ctx->enc_conv_down_w.size() > (size_t)il && ctx->enc_conv_down_w[il])
++                                     ? ctx->enc_conv_down_w[il]
++                                     : ggml_reshape_2d(ctx0, b.conv_down_w, in_ch, out_ch);
++                x = ggml_mul_mat(ctx0, w, x);
+                 if (b.conv_down_b)
+                     x = ggml_add(ctx0, x, b.conv_down_b);
+             }

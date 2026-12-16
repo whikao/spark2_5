@@ -286,6 +286,21 @@ jobs:
           grep -q 'CRISPASR_GRANITE_ENC_RPE_V2' src/granite_speech.cpp
           echo "granite enc rpe v2 patch applied on crispasr $(git rev-parse --short HEAD)"
 
+      - name: Apply granite encoder conv1x1 weights 2D F16 repack patch (tiled/HMX)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/granite-enc-conv-w2.patch"
+          PATCH=/tmp/granite-enc-conv-w2.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_GRANITE_ENC_CONV_W2' src/granite_speech.cpp
+          grep -q 'granite_enc_prepare_conv_weights' src/granite_speech.cpp
+          echo "granite enc conv w2 patch applied on crispasr $(git rev-parse --short HEAD)"
+
       - name: Record upstream commits
         run: |
           echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
