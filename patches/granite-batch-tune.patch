@@ -1,0 +1,651 @@
+--- a/src/granite_speech.cpp
++++ b/src/granite_speech.cpp
+@@ -297,6 +297,23 @@
+     int cached_batch_lk = 0;
+     ggml_gallocr_t batch_galloc = nullptr;
+ 
++    // Persistent encoder RPE lookup table on the compute backend (avoids
++    // rebuilding + re-uploading ~320 MiB of host tables on every slice).
++    ggml_context* enc_rpe_ctx = nullptr;
++    ggml_backend_buffer_t enc_rpe_buf = nullptr;
++    ggml_tensor* enc_rpe_t = nullptr;
++    int enc_rpe_layers = 0;
++
++    // Cached batched (multi-lane) prefill graph, keyed on (lanes, P, Lk).
++    ggml_cgraph* cached_pbatch_gf = nullptr;
++    ggml_context* cached_pbatch_ctx = nullptr;
++    std::vector<uint8_t> cached_pbatch_meta;
++    int cached_pbatch_lanes = 0;
++    int cached_pbatch_P = 0;
++    int cached_pbatch_lk = 0;
++    ggml_gallocr_t pbatch_galloc = nullptr;
++    std::vector<uint8_t> pre_mask_buf; // host staging for the (Lk,grp,1,P) mask
++
+     int n_threads = 4;
+ 
+     // Cached bucketed LLM-decode graph: fixed KV read extent (dec_bucket_len)
+@@ -907,10 +924,18 @@
+         ggml_gallocr_free(ctx->argmax_galloc);
+     if (ctx->batch_galloc)
+         ggml_gallocr_free(ctx->batch_galloc);
++    if (ctx->pbatch_galloc)
++        ggml_gallocr_free(ctx->pbatch_galloc);
+     if (ctx->cached_dec_ctx)
+         ggml_free(ctx->cached_dec_ctx);
+     if (ctx->cached_batch_ctx)
+         ggml_free(ctx->cached_batch_ctx);
++    if (ctx->cached_pbatch_ctx)
++        ggml_free(ctx->cached_pbatch_ctx);
++    if (ctx->enc_rpe_buf)
++        ggml_backend_buffer_free(ctx->enc_rpe_buf);
++    if (ctx->enc_rpe_ctx)
++        ggml_free(ctx->enc_rpe_ctx);
+     if (ctx->sched)
+         ggml_backend_sched_free(ctx->sched);
+     if (ctx->kv_buf)
+@@ -1213,9 +1238,15 @@
+     // direct memcpy at offset il * (ctx_size * hd * ctx_size).
+     // Reshaping to ne=[hd, ctx_size, ctx_size, n_layers] gives axes
+     // [d, r, c, layer]; per-layer slicing uses ggml_view_3d on the layer dim.
+-    ggml_tensor* rpe_tensor = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, ctx_size * hd, ctx_size, with_rpe ? n_layers : 1);
+-    ggml_set_name(rpe_tensor, "rpe_lookup");
+-    ggml_set_input(rpe_tensor);
++    ggml_tensor* rpe_tensor = nullptr;
++    if (with_rpe && ctx->enc_rpe_t && ctx->enc_rpe_layers == n_layers &&
++        ctx->enc_rpe_t->ne[0] == (int64_t)ctx_size * hd && ctx->enc_rpe_t->ne[1] == ctx_size) {
++        rpe_tensor = ctx->enc_rpe_t; // persistent device table, no per-slice upload
++    } else {
++        rpe_tensor = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, ctx_size * hd, ctx_size, with_rpe ? n_layers : 1);
++        ggml_set_name(rpe_tensor, "rpe_lookup");
++        ggml_set_input(rpe_tensor);
++    }
+ 
+     ggml_tensor* rpe_4d = with_rpe ? ggml_reshape_4d(ctx0, rpe_tensor, hd, ctx_size, ctx_size, n_layers) : nullptr;
+ 
+@@ -1524,6 +1555,48 @@
+     if (!with_rpe)
+         fprintf(stderr, "granite_encoder_graph: rpe_per_layer missing entries — using approximate no-RPE path\n");
+ 
++    const size_t rpe_per_layer = (size_t)ctx_size * hd * ctx_size;
++    bool rpe_cached = false;
++    {
++        const char* e = std::getenv("CRISPASR_GRANITE_ENC_RPE_CACHE");
++        const bool want_cache = !(e && e[0] == '0');
++        if (with_rpe && want_cache) {
++            if (!ctx->enc_rpe_t || ctx->enc_rpe_layers != n_layers || ctx->enc_rpe_t->ne[0] != (int64_t)ctx_size * hd ||
++                ctx->enc_rpe_t->ne[1] != ctx_size) {
++                if (ctx->enc_rpe_buf) {
++                    ggml_backend_buffer_free(ctx->enc_rpe_buf);
++                    ctx->enc_rpe_buf = nullptr;
++                }
++                if (ctx->enc_rpe_ctx) {
++                    ggml_free(ctx->enc_rpe_ctx);
++                    ctx->enc_rpe_ctx = nullptr;
++                }
++                ctx->enc_rpe_t = nullptr;
++                ctx->enc_rpe_layers = 0;
++                ggml_init_params rip = {ggml_tensor_overhead(), nullptr, true};
++                ctx->enc_rpe_ctx = ggml_init(rip);
++                ggml_tensor* t = ggml_new_tensor_3d(ctx->enc_rpe_ctx, GGML_TYPE_F32, ctx_size * hd, ctx_size, n_layers);
++                size_t bytes = ggml_nbytes(t);
++                ctx->enc_rpe_buf = ggml_backend_alloc_buffer(ctx->backend, bytes);
++                if (ctx->enc_rpe_buf) {
++                    ggml_backend_tensor_alloc(ctx->enc_rpe_buf, t, ggml_backend_buffer_get_base(ctx->enc_rpe_buf));
++                    for (int il = 0; il < n_layers; il++) {
++                        if ((int)ctx->rpe_per_layer.size() > il && ctx->rpe_per_layer[il].size() == rpe_per_layer) {
++                            ggml_backend_tensor_set(t, ctx->rpe_per_layer[il].data(), (size_t)il * rpe_per_layer * sizeof(float),
++                                                    rpe_per_layer * sizeof(float));
++                        }
++                    }
++                    ctx->enc_rpe_t = t;
++                    ctx->enc_rpe_layers = n_layers;
++                } else {
++                    ggml_free(ctx->enc_rpe_ctx);
++                    ctx->enc_rpe_ctx = nullptr;
++                }
++            }
++            rpe_cached = ctx->enc_rpe_t != nullptr;
++        }
++    }
++
+     // #235: always rebuild — cached graph has stale GPU buffer handles after sched regrow
+     ggml_cgraph* gf;
+     {
+@@ -1571,9 +1644,9 @@
+     // direct memcpy at offset il * per_layer.
+     // Without with_rpe, the tensor still exists in the graph (declared as
+     // input) but is unused — fill with zeros to satisfy the scheduler.
+-    ggml_tensor* rpe_t = ggml_graph_get_tensor(gf, "rpe_lookup");
++    ggml_tensor* rpe_t = rpe_cached ? nullptr : ggml_graph_get_tensor(gf, "rpe_lookup");
+     if (rpe_t) {
+-        const size_t per_layer = (size_t)ctx_size * hd * ctx_size;
++        const size_t per_layer = rpe_per_layer;
+         if (with_rpe) {
+             std::vector<float> stacked(per_layer * n_layers, 0.0f);
+             for (int il = 0; il < n_layers; il++) {
+@@ -2387,6 +2460,19 @@
+         ggml_gallocr_free(ctx->batch_galloc);
+         ctx->batch_galloc = nullptr;
+     }
++    if (ctx->cached_pbatch_ctx) {
++        ggml_free(ctx->cached_pbatch_ctx);
++        ctx->cached_pbatch_ctx = nullptr;
++    }
++    ctx->cached_pbatch_gf = nullptr;
++    ctx->cached_pbatch_lanes = 0;
++    ctx->cached_pbatch_P = 0;
++    ctx->cached_pbatch_lk = 0;
++    ctx->cached_pbatch_meta.assign(ctx->cached_pbatch_meta.size(), 0);
++    if (ctx->pbatch_galloc) {
++        ggml_gallocr_free(ctx->pbatch_galloc);
++        ctx->pbatch_galloc = nullptr;
++    }
+     if (ctx->cached_dec_ctx) {
+         ggml_free(ctx->cached_dec_ctx);
+         ctx->cached_dec_ctx = nullptr;
+@@ -2462,6 +2548,22 @@
+     return true;
+ }
+ 
++extern "C" bool granite_speech_kv_ensure_batched(struct granite_speech_context* ctx, int need_ctx, int n_lanes,
++                                                 int* out_ctx) {
++    if (!ctx || need_ctx <= 0 || n_lanes <= 0)
++        return false;
++    if (ctx->kv_k && ctx->kv_lanes >= n_lanes && ctx->kv_max_ctx >= need_ctx) {
++        if (out_ctx)
++            *out_ctx = ctx->kv_max_ctx;
++        return true;
++    }
++    if (!granite_speech_kv_init_batched(ctx, need_ctx, n_lanes))
++        return false;
++    if (out_ctx)
++        *out_ctx = ctx->kv_max_ctx;
++    return true;
++}
++
+ extern "C" bool granite_speech_kv_init(struct granite_speech_context* ctx, int max_ctx) {
+     return granite_speech_kv_init_batched(ctx, max_ctx, 1);
+ }
+@@ -3290,7 +3392,7 @@
+ 
+ extern "C" float* granite_speech_run_llm_kv_batched(struct granite_speech_context* ctx, const float* inputs_embeds,
+                                                     int n_lanes, const int32_t* positions, int* out_vocab_size) {
+-    if (!ctx || !inputs_embeds || !positions || n_lanes <= 0 || ctx->kv_lanes != n_lanes)
++    if (!ctx || !inputs_embeds || !positions || n_lanes <= 0 || ctx->kv_lanes < n_lanes)
+         return nullptr;
+     const auto& hp = ctx->model.hparams;
+     const int d = (int)hp.llm_d_model;
+@@ -3359,6 +3461,224 @@
+     if (out_vocab_size)
+         *out_vocab_size = vocab;
+     return result;
++}
++
++
++// ===========================================================================
++// Cross-lane batched prefill (padded prompts, one forward pass).
++// Column c = lane * P + tok (tok = 0..P-1). Each lane's K/V rows 0..P-1 are
++// written into its own KV slots; padding rows >= prompt_len are harmless because
++// decode overwrites row prompt_len before the causal mask exposes it.
++// ===========================================================================
++static ggml_cgraph* granite_build_llm_prefill_batched(granite_speech_context* ctx, int M, int P) {
++    const int Lk = ctx->kv_max_ctx;
++    if (ctx->cached_pbatch_gf && ctx->cached_pbatch_lanes == M && ctx->cached_pbatch_P == P &&
++        ctx->cached_pbatch_lk == Lk)
++        return ctx->cached_pbatch_gf;
++    if (ctx->cached_pbatch_ctx) {
++        ggml_free(ctx->cached_pbatch_ctx);
++        ctx->cached_pbatch_ctx = nullptr;
++        ctx->cached_pbatch_gf = nullptr;
++    }
++    if (ctx->pbatch_galloc) {
++        ggml_gallocr_free(ctx->pbatch_galloc);
++        ctx->pbatch_galloc = nullptr;
++    }
++
++    const auto& m = ctx->model;
++    const auto& hp = m.hparams;
++    const int d = (int)hp.llm_d_model;
++    const int n_layers = (int)hp.llm_n_layers;
++    const int n_q = (int)hp.llm_n_heads;
++    const int n_kv = (int)hp.llm_n_kv_heads;
++    const int hd = (int)hp.llm_head_dim;
++    const int grp = n_q / n_kv;
++    const int PT = P * M;
++
++    ctx->cached_pbatch_meta.assign(ggml_tensor_overhead() * 16384 + ggml_graph_overhead_custom(16384, false), 0);
++    ggml_init_params ip = {ctx->cached_pbatch_meta.size(), ctx->cached_pbatch_meta.data(), true};
++    ctx->cached_pbatch_ctx = ggml_init(ip);
++    ggml_context* ctx0 = ctx->cached_pbatch_ctx;
++    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
++
++    ggml_tensor* embeds = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, PT);
++    ggml_set_name(embeds, "pre_embeds");
++    ggml_set_input(embeds);
++
++    ggml_tensor* positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, PT);
++    ggml_set_name(positions, "pre_positions");
++    ggml_set_input(positions);
++
++    ggml_tensor* mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, P);
++    ggml_set_name(mask, "pre_mask");
++    ggml_set_input(mask);
++
++    core_granite_llm::Hparams llm_hp = {};
++    llm_hp.n_layers = n_layers;
++    llm_hp.d_model = d;
++    llm_hp.n_heads = n_q;
++    llm_hp.n_kv_heads = n_kv;
++    llm_hp.head_dim = hd;
++    llm_hp.rms_eps = hp.llm_rms_eps;
++    llm_hp.rope_theta = hp.llm_rope_theta;
++    llm_hp.rope = hp.llm_rope;
++    llm_hp.embedding_multiplier = hp.embedding_multiplier;
++    llm_hp.attention_multiplier = hp.attention_multiplier;
++    llm_hp.residual_multiplier = hp.residual_multiplier;
++    const auto kvp_rope = core_granite_llm::attention_params(llm_hp);
++
++    ggml_tensor* cur = ggml_scale(ctx0, embeds, hp.embedding_multiplier);
++
++    for (int il = 0; il < n_layers; il++) {
++        const auto& b = m.llm.blocks[il];
++        ggml_tensor* residual = cur;
++
++        cur = ggml_rms_norm(ctx0, cur, hp.llm_rms_eps);
++        cur = ggml_mul(ctx0, cur, b.attn_norm_w);
++
++        ggml_tensor* Q = ggml_mul_mat(ctx0, b.attn_q_w, cur); // (n_q*hd, PT)
++        ggml_tensor* K = ggml_mul_mat(ctx0, b.attn_k_w, cur); // (n_kv*hd, PT)
++        ggml_tensor* V = ggml_mul_mat(ctx0, b.attn_v_w, cur); // (n_kv*hd, PT)
++
++        Q = ggml_reshape_3d(ctx0, Q, hd, n_q, PT);
++        K = ggml_reshape_3d(ctx0, K, hd, n_kv, PT);
++        V = ggml_reshape_3d(ctx0, V, hd, n_kv, PT);
++
++        Q = ggml_rope_ext(ctx0, Q, positions, nullptr, hd, kvp_rope.rope_type, kvp_rope.n_ctx_orig, kvp_rope.rope_theta,
++                          kvp_rope.rope_freq_scale, kvp_rope.rope_ext_factor, kvp_rope.rope_attn_factor,
++                          kvp_rope.rope_beta_fast, kvp_rope.rope_beta_slow);
++        K = ggml_rope_ext(ctx0, K, positions, nullptr, hd, kvp_rope.rope_type, kvp_rope.n_ctx_orig, kvp_rope.rope_theta,
++                          kvp_rope.rope_freq_scale, kvp_rope.rope_ext_factor, kvp_rope.rope_attn_factor,
++                          kvp_rope.rope_beta_fast, kvp_rope.rope_beta_slow);
++        Q = ggml_cont(ctx0, Q);
++        K = ggml_cont(ctx0, K);
++        V = ggml_cont(ctx0, V);
++
++        // (hd, n_kv, P, M) -> (hd, P, n_kv, M) : position rows, kv heads, lanes
++        ggml_tensor* K4 = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_4d(ctx0, K, hd, n_kv, P, M), 0, 2, 1, 3));
++        ggml_tensor* V4 = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_4d(ctx0, V, hd, n_kv, P, M), 0, 2, 1, 3));
++
++        const size_t slot_nb = (size_t)n_kv * ctx->kv_k->nb[2];
++        ggml_tensor* k_dst = ggml_view_4d(ctx0, ctx->kv_k, hd, P, n_kv, M, ctx->kv_k->nb[1], ctx->kv_k->nb[2],
++                                          slot_nb, (size_t)il * ctx->kv_k->nb[3]);
++        ggml_tensor* v_dst = ggml_view_4d(ctx0, ctx->kv_v, hd, P, n_kv, M, ctx->kv_v->nb[1], ctx->kv_v->nb[2],
++                                          slot_nb, (size_t)il * ctx->kv_v->nb[3]);
++        ggml_tensor* sr_k = ggml_cpy(ctx0, K4, k_dst);
++        ggml_tensor* sr_v = ggml_cpy(ctx0, V4, v_dst);
++        ggml_build_forward_expand(gf, sr_k);
++        ggml_build_forward_expand(gf, sr_v);
++
++        // Per-lane flash attention over each lane's own KV slots (shares the
++        // batched linear layers above, keeps flash-attn speed instead of dense
++        // P x Lk attention). Padding queries t >= prompt_len produce output that
++        // is discarded; valid queries only see k <= t via the causal mask.
++        ggml_tensor* attn = nullptr;
++        for (int lane = 0; lane < M; lane++) {
++            ggml_tensor* Ql = ggml_view_3d(ctx0, Q, hd, n_q, P, Q->nb[1], Q->nb[2], (size_t)lane * P * Q->nb[2]);
++            Ql = ggml_cont(ctx0, ggml_permute(ctx0, Ql, 0, 2, 1, 3)); // (hd, P, n_q)
++            const size_t lane_off = (size_t)il * ctx->kv_k->nb[3] + (size_t)lane * n_kv * ctx->kv_k->nb[2];
++            ggml_tensor* Kl = ggml_view_3d(ctx0, ctx->kv_k, hd, Lk, n_kv, ctx->kv_k->nb[1], ctx->kv_k->nb[2],
++                                           lane_off);
++            ggml_tensor* Vl = ggml_view_3d(ctx0, ctx->kv_v, hd, Lk, n_kv, ctx->kv_v->nb[1], ctx->kv_v->nb[2],
++                                           lane_off);
++            ggml_tensor* Al = ggml_flash_attn_ext(ctx0, Ql, Kl, Vl, mask, hp.attention_multiplier, 0.0f, 0.0f);
++            Al = ggml_reshape_2d(ctx0, Al, (int64_t)hd * n_q, P);
++            if (!attn)
++                attn = Al;
++            else
++                attn = ggml_concat(ctx0, attn, Al, 1);
++        }
++
++        ggml_tensor* out = ggml_mul_mat(ctx0, b.attn_out_w, attn);
++        cur = ggml_add(ctx0, residual, ggml_scale(ctx0, out, hp.residual_multiplier));
++
++        residual = cur;
++        cur = ggml_rms_norm(ctx0, cur, hp.llm_rms_eps);
++        cur = ggml_mul(ctx0, cur, b.ffn_norm_w);
++        cur = core_ffn::swiglu(ctx0, cur, b.ffn_gate_w, b.ffn_up_w, b.ffn_down_w);
++        cur = ggml_add(ctx0, residual, ggml_scale(ctx0, cur, hp.residual_multiplier));
++    }
++
++    cur = ggml_rms_norm(ctx0, cur, hp.llm_rms_eps);
++    cur = ggml_mul(ctx0, cur, m.llm.output_norm_w);
++    cur = ggml_mul_mat(ctx0, m.llm.output_w, cur);
++    cur = ggml_scale(ctx0, cur, 1.0f / hp.logits_scaling);
++
++    ggml_set_name(cur, "pre_logits");
++    ggml_build_forward_expand(gf, cur);
++
++    ctx->cached_pbatch_gf = gf;
++    ctx->cached_pbatch_lanes = M;
++    ctx->cached_pbatch_P = P;
++    ctx->cached_pbatch_lk = Lk;
++    return gf;
++}
++
++extern "C" float* granite_speech_run_llm_kv_prefill_batched(struct granite_speech_context* ctx, const float* inputs_embeds,
++                                                             int n_lanes, int P, int* out_vocab_size) {
++    if (!ctx || !inputs_embeds || n_lanes <= 0 || P <= 0 || ctx->kv_lanes < n_lanes)
++        return nullptr;
++    const auto& hp = ctx->model.hparams;
++    const int d = (int)hp.llm_d_model;
++    const int vocab = (int)hp.llm_vocab_size;
++    const int n_q = (int)hp.llm_n_heads;
++    const int n_kv = (int)hp.llm_n_kv_heads;
++    const int grp = n_q / n_kv;
++    const int Lk = ctx->kv_max_ctx;
++    if (P > Lk || grp <= 0)
++        return nullptr;
++
++    ggml_cgraph* gf = granite_build_llm_prefill_batched(ctx, n_lanes, P);
++    const bool use_ga = granite_dec_use_gallocr(ctx);
++    if (use_ga) {
++        if (!ctx->pbatch_galloc) {
++            ctx->pbatch_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(ctx->backend));
++            if (!ctx->pbatch_galloc || !ggml_gallocr_alloc_graph(ctx->pbatch_galloc, gf)) {
++                if (ctx->pbatch_galloc) {
++                    ggml_gallocr_free(ctx->pbatch_galloc);
++                    ctx->pbatch_galloc = nullptr;
++                }
++                return nullptr;
++            }
++        }
++    } else {
++        ggml_backend_sched_reset(ctx->sched);
++        if (!ggml_backend_sched_alloc_graph(ctx->sched, gf))
++            return nullptr;
++    }
++
++    const int PT = P * n_lanes;
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "pre_embeds"), inputs_embeds, 0,
++                            (size_t)d * PT * sizeof(float));
++    std::vector<int32_t> pos((size_t)PT);
++    for (int i = 0; i < PT; i++)
++        pos[i] = i % P;
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "pre_positions"), pos.data(), 0, pos.size() * sizeof(int32_t));
++
++    const size_t mask_n = (size_t)Lk * P;
++    ctx->pre_mask_buf.assign(mask_n * sizeof(ggml_fp16_t), 0);
++    ggml_fp16_t* pmask = (ggml_fp16_t*)ctx->pre_mask_buf.data();
++    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
++    const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
++    for (int t = 0; t < P; t++) {
++        ggml_fp16_t* row = pmask + (size_t)Lk * t;
++        for (int k = 0; k < Lk; k++)
++            row[k] = (k <= t) ? zero : neg_inf;
++    }
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "pre_mask"), pmask, 0, ctx->pre_mask_buf.size());
++
++    const ggml_status st = use_ga ? ggml_backend_graph_compute(ctx->backend, gf)
++                                  : core_sched_prof::compute(ctx->sched, gf, "granite-speech");
++    if (st != GGML_STATUS_SUCCESS)
++        return nullptr;
++    ggml_tensor* logits_t = ggml_graph_get_tensor(gf, "pre_logits");
++    float* result = (float*)malloc((size_t)vocab * PT * sizeof(float));
++    if (!result)
++        return nullptr;
++    ggml_backend_tensor_get(logits_t, result, 0, (size_t)vocab * PT * sizeof(float));
++    if (out_vocab_size)
++        *out_vocab_size = vocab;
++    return result;
+ }
+ 
+ extern "C" float* granite_speech_embed_tokens(struct granite_speech_context* ctx, const int32_t* input_ids,
+--- a/src/granite_speech.h
++++ b/src/granite_speech.h
+@@ -69,6 +69,11 @@
+ // Requires the default F16/F32 (non-quantised) KV cache and n_heads % n_kv_heads == 0.
+ bool granite_speech_batch_decode_ready(struct granite_speech_context* ctx);
+ bool granite_speech_kv_init_batched(struct granite_speech_context* ctx, int max_ctx, int n_lanes);
++// Ensure a batched KV cache with at least need_ctx rows per lane and at least
++// n_lanes lanes. Reuses the existing allocation when it already satisfies the
++// request (same-lane-count or wider, capacity >= need_ctx) instead of freeing
++// and reallocating; *out_ctx receives the effective row capacity.
++bool granite_speech_kv_ensure_batched(struct granite_speech_context* ctx, int need_ctx, int n_lanes, int* out_ctx);
+ // Prefill one lane (lane in [0, n_lanes)). Returns last-token logits (vocab,) F32.
+ float* granite_speech_run_llm_kv_lane(struct granite_speech_context* ctx, const float* inputs_embeds, int n_tokens,
+                                       int n_past, int lane, int* out_vocab_size);
+@@ -77,6 +82,13 @@
+ // that lane. Returns malloc'd logits (n_lanes * vocab) row-major.
+ float* granite_speech_run_llm_kv_batched(struct granite_speech_context* ctx, const float* inputs_embeds,
+                                          int n_lanes, const int32_t* positions, int* out_vocab_size);
++// Cross-lane batched prefill: each lane's prompt is padded to P tokens
++// (column c = lane*P + tok, tok-major within lane), a single LLM forward with
++// T = P*n_lanes tokens reads all weights once and writes each lane's KV rows
++// 0..P-1. Returns malloc'd logits (vocab * P * n_lanes) with the same column
++// layout, or nullptr on failure/unsupported.
++float* granite_speech_run_llm_kv_prefill_batched(struct granite_speech_context* ctx, const float* inputs_embeds,
++                                                  int n_lanes, int P, int* out_vocab_size);
+ 
+ // Run LLM forward with KV cache. Returns last-token logits (vocab,) F32.
+ float* granite_speech_run_llm_kv(struct granite_speech_context* ctx, const float* inputs_embeds, int n_tokens,
+--- a/examples/cli/crispasr_backend_granite.cpp
++++ b/examples/cli/crispasr_backend_granite.cpp
+@@ -35,6 +35,30 @@
+ 
+ namespace {
+ 
++// Env switch helpers for the batched-decode path (each switch is independent):
++//   CRISPASR_GRANITE_BATCH_MAX      group size 1..8 (default 4, 1 disables)
++//   CRISPASR_GRANITE_BATCH_REUSE_KV  1=reuse multi-lane KV across calls (default 1)
++//   CRISPASR_GRANITE_BATCH_TIGHT_KV  1=size KV rows to prompt+max_new (default 1, 0=4096)
++//   CRISPASR_GRANITE_BATCH_PREFILL   1=batch prefill across lanes (default 1)
++bool granite_env_flag(const char* name, bool def) {
++    const char* e = std::getenv(name);
++    if (!e || !e[0])
++        return def;
++    return e[0] != '0';
++}
++
++int granite_batch_max_items() {
++    int v = 4;
++    if (const char* e = std::getenv("CRISPASR_GRANITE_BATCH_MAX"))
++        if (e[0])
++            v = std::atoi(e);
++    if (v < 1)
++        v = 1;
++    if (v > 8)
++        v = 8;
++    return v;
++}
++
+ // Granite chat-template prefix / suffix used around the audio placeholder.
+ // For granite-4.0-1b-speech the constants below are the exact tokens
+ // captured from the HF chat template under the GPT-NeoX tokenizer; for
+@@ -722,12 +746,15 @@
+     bool supports_batch_transcribe() const override {
+         if (!ctx_)
+             return false;
++        if (granite_batch_max_items() < 2)
++            return false;
++        // plus models keep the original per-slice path (timestamps / SAA prompt)
+         if (!granite_speech_is_plus(ctx_))
+             return granite_speech_batch_decode_ready(ctx_);
+         return false;
+     }
+ 
+-    int batch_transcribe_max_items() const override { return 4; }
++    int batch_transcribe_max_items() const override { return granite_batch_max_items(); }
+ 
+     std::vector<std::vector<crispasr_segment>> transcribe_batch(const std::vector<crispasr_batch_item>& items,
+                                                                 const whisper_params& params) override {
+@@ -741,9 +768,14 @@
+                 r.push_back(transcribe(it.samples, it.n_samples, it.t_offset_cs, params));
+             return r;
+         };
++        const bool reuse_kv = granite_env_flag("CRISPASR_GRANITE_BATCH_REUSE_KV", true);
++        const bool tight_kv = granite_env_flag("CRISPASR_GRANITE_BATCH_TIGHT_KV", true);
++        const bool prefill_batch = granite_env_flag("CRISPASR_GRANITE_BATCH_PREFILL", true);
+         const int M = (int)items.size();
+-        if (M < 2 || !supports_batch_transcribe() || params.beam_size > 1 || params.diarize ||
+-            params.temperature > 0.0f)
++        // M == 1 is only taken on the lane path when REUSE_KV is on, so a
++        // trailing under-filled group doesn't reallocate the KV cache.
++        if (M < 1 || (M < 2 && !reuse_kv) || !supports_batch_transcribe() || params.beam_size > 1 ||
++            params.diarize || params.temperature > 0.0f)
+             return serial_all();
+ 
+         struct lane_t {
+@@ -815,38 +847,95 @@
+             max_prompt = std::max(max_prompt, (int)p.size());
+         }
+         const int max_new = params.max_new_tokens > 0 ? params.max_new_tokens : 200;
+-        int Lk = max_prompt + max_new + 1;
+-        if (Lk > 4096)
+-            Lk = 4096;
+-        Lk = ((Lk + 127) / 128) * 128;
+-        if (Lk > 4096)
+-            Lk = 4096;
+-        if (Lk <= max_prompt || !granite_speech_kv_init_batched(ctx_, Lk, M)) {
++        int Lk = 4096;
++        if (tight_kv) {
++            // Size rows to exactly prompt + generation budget (rounded up to 128).
++            // max_new stays unchanged, so generation length is not reduced; if a
++            // lane ever hits the row cap before EOS we fall back to serial below.
++            Lk = max_prompt + max_new + 1;
++            if (Lk > 4096)
++                Lk = 4096;
++            Lk = ((Lk + 127) / 128) * 128;
++            if (Lk > 4096)
++                Lk = 4096;
++        }
++        if (Lk <= max_prompt) {
++            cleanup();
++            return serial_all();
++        }
++        if (reuse_kv) {
++            int eff_lk = 0;
++            if (!granite_speech_kv_ensure_batched(ctx_, Lk, M, &eff_lk)) {
++                cleanup();
++                return serial_all();
++            }
++            Lk = eff_lk;
++        } else if (!granite_speech_kv_init_batched(ctx_, Lk, M)) {
+             cleanup();
+             return serial_all();
+         }
+ 
+         const int vocab = granite_speech_vocab_size(ctx_);
+         // Foreground the first token of each lane from its prefill logits.
++        // Prefill all lanes in one padded forward when enabled; on failure fall
++        // back to per-lane prefill with the same projections.
+         bool dec_ok = true;
+-        for (int i = 0; i < M && dec_ok; i++) {
+-            auto& l = L[i];
+-            const int n = (int)l.prompt.size();
+-            float* emb = granite_speech_embed_tokens(ctx_, l.prompt.data(), n);
+-            if (!emb) { dec_ok = false; break; }
+-            std::memcpy(emb + (size_t)prefix_ids.size() * proj_dim, l.proj,
+-                        (size_t)l.proj_n * proj_dim * sizeof(float));
+-            free(l.proj);
+-            l.proj = nullptr;
+-            int v = 0;
+-            float* logits = granite_speech_run_llm_kv_lane(ctx_, emb, n, 0, i, &v);
+-            free(emb);
+-            if (!logits) { dec_ok = false; break; }
+-            int32_t first = core_greedy_decode::argmax(logits, v);
+-            float p = core_greedy_decode::softmax_of(logits, v, first, logits[first]);
+-            free(logits);
+-            l.tokens.push_back(first);
+-            l.probs.push_back(p);
++        bool prefilled = false;
++        if (prefill_batch && M >= 1) {
++            const int P = max_prompt;
++            std::vector<float> emb((size_t)proj_dim * P * M, 0.0f);
++            std::vector<int> lens((size_t)M, 0);
++            bool emb_ok = true;
++            for (int i = 0; i < M && emb_ok; i++) {
++                auto& l = L[i];
++                const int n = (int)l.prompt.size();
++                lens[i] = n;
++                float* e = granite_speech_embed_tokens(ctx_, l.prompt.data(), n);
++                if (!e) { emb_ok = false; break; }
++                // lane i occupies columns [i*P, i*P + n) contiguously
++                std::memcpy(&emb[(size_t)i * P * proj_dim], e, (size_t)n * proj_dim * sizeof(float));
++                free(e);
++                std::memcpy(&emb[((size_t)i * P + prefix_ids.size()) * proj_dim], l.proj,
++                            (size_t)l.proj_n * proj_dim * sizeof(float));
++            }
++            if (emb_ok) {
++                int v = 0;
++                float* logits = granite_speech_run_llm_kv_prefill_batched(ctx_, emb.data(), M, P, &v);
++                if (logits) {
++                    for (int i = 0; i < M; i++) {
++                        const float* lg = logits + (size_t)(i * P + lens[i] - 1) * v;
++                        int32_t first = core_greedy_decode::argmax(lg, v);
++                        float p = core_greedy_decode::softmax_of(lg, v, first, lg[first]);
++                        L[i].tokens.push_back(first);
++                        L[i].probs.push_back(p);
++                        free(L[i].proj);
++                        L[i].proj = nullptr;
++                    }
++                    free(logits);
++                    prefilled = true;
++                }
++            }
++        }
++        if (!prefilled) {
++            for (int i = 0; i < M && dec_ok; i++) {
++                auto& l = L[i];
++                const int n = (int)l.prompt.size();
++                float* emb = granite_speech_embed_tokens(ctx_, l.prompt.data(), n);
++                if (!emb) { dec_ok = false; break; }
++                std::memcpy(emb + (size_t)prefix_ids.size() * proj_dim, l.proj,
++                            (size_t)l.proj_n * proj_dim * sizeof(float));
++                free(l.proj);
++                l.proj = nullptr;
++                int v = 0;
++                float* logits = granite_speech_run_llm_kv_lane(ctx_, emb, n, 0, i, &v);
++                free(emb);
++                if (!logits) { dec_ok = false; break; }
++                int32_t first = core_greedy_decode::argmax(logits, v);
++                float p = core_greedy_decode::softmax_of(logits, v, first, logits[first]);
++                free(logits);
++                l.tokens.push_back(first);
++                l.probs.push_back(p);
++            }
+         }
+         if (!dec_ok) {
+             cleanup();
+@@ -859,9 +948,12 @@
+             bool done = true;
+         };
+         std::vector<lane_state> st(M);
++        bool truncated = false;
+         for (int i = 0; i < M; i++) {
+             st[i].last = L[i].tokens[0];
+             st[i].n_past = (int)L[i].prompt.size();
++            if (st[i].last != eos_tok && (int)L[i].tokens.size() < max_new && st[i].n_past >= Lk)
++                truncated = true;
+             st[i].done = (st[i].last == eos_tok || (int)L[i].tokens.size() >= max_new || st[i].n_past >= Lk);
+         }
+         const int32_t dummy_id = 0;
+@@ -898,13 +990,17 @@
+                 L[i].probs.push_back(p);
+                 st[i].last = nx;
+                 st[i].n_past++;
+-                if (nx == eos_tok || (int)L[i].tokens.size() >= max_new || st[i].n_past >= Lk)
++                if (nx == eos_tok || (int)L[i].tokens.size() >= max_new) {
++                    st[i].done = true;
++                } else if (st[i].n_past >= Lk) {
+                     st[i].done = true;
++                    truncated = true; // hit row cap before EOS -> rerun serially
++                }
+             }
+             free(logits);
+         }
+         cleanup();
+-        if (!dec_ok)
++        if (!dec_ok || truncated)
+             return serial_all();
+ 
+         // Per-lane post-processing mirrored from the greedy tail of transcribe().

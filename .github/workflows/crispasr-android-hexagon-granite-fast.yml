@@ -252,6 +252,26 @@ jobs:
           grep -q 'supports_batch_transcribe' examples/cli/crispasr_run.cpp
           echo "granite batch decode patch applied on crispasr $(git rev-parse --short HEAD)"
 
+      - name: Apply granite batch tuning patch (KV reuse, tight rows, env M, batched prefill, encoder RPE cache)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/granite-batch-tune.patch"
+          PATCH=/tmp/granite-batch-tune.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_GRANITE_BATCH_MAX' examples/cli/crispasr_backend_granite.cpp
+          grep -q 'CRISPASR_GRANITE_BATCH_PREFILL' examples/cli/crispasr_backend_granite.cpp
+          grep -q 'CRISPASR_GRANITE_BATCH_REUSE_KV' examples/cli/crispasr_backend_granite.cpp
+          grep -q 'CRISPASR_GRANITE_BATCH_TIGHT_KV' examples/cli/crispasr_backend_granite.cpp
+          grep -q 'granite_speech_run_llm_kv_prefill_batched' src/granite_speech.cpp
+          grep -q 'granite_speech_kv_ensure_batched' src/granite_speech.cpp
+          grep -q 'CRISPASR_GRANITE_ENC_RPE_CACHE' src/granite_speech.cpp
+          echo "granite batch tuning patch applied on crispasr $(git rev-parse --short HEAD)"
+
       - name: Record upstream commits
         run: |
           echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
@@ -371,6 +391,13 @@ jobs:
                 printf "  默认开启（普通 ASR 贪心路径，4 条切片一批解码）；CRISPASR_GRANITE_BATCH_DECODE=0 关闭（A/B 对照）\n"
                 printf "  每条切片独立 KV 行、独立 prompt 长度；批量日志含 batch processing N slices with batch_size=4\n"
                 printf "  仅非 plus 模型 + 非量化 KV + 贪心解码生效，其余自动回退逐条 transcribe\n"
+                printf "\npatch 11: granite 批量解码调优（各开关独立可 A/B）:\n"
+                printf "  CRISPASR_GRANITE_BATCH_MAX=4        组大小 1..8（默认 4，1 等价关闭批量）\n"
+                printf "  CRISPASR_GRANITE_BATCH_TIGHT_KV=0   关闭按 prompt+max_new 收紧 KV 行（回到 rows=4096）\n"
+                printf "  CRISPASR_GRANITE_BATCH_REUSE_KV=0   关闭多 lane KV 复用（末尾不足 4 条退回串行重分配）\n"
+                printf "  CRISPASR_GRANITE_BATCH_PREFILL=0    关闭跨 lane 批量 prefill（回到逐 lane prefill）\n"
+                printf "  CRISPASR_GRANITE_ENC_RPE_CACHE=0    关闭 encoder RPE 常驻缓存（每切片重新上传约 320MiB）\n"
+                printf "  行桶命中上限未到 EOS 时自动回退串行重跑，保证不被截断\n"
               } > pkg/BUILD_INFO.txt
             '
 
