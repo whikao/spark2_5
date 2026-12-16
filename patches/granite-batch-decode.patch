@@ -1,0 +1,1104 @@
+--- a/src/granite_speech.cpp
++++ b/src/granite_speech.cpp
+@@ -286,6 +286,16 @@
+     ggml_backend_buffer_t kv_buf = nullptr;
+     ggml_tensor* kv_k = nullptr;
+     ggml_tensor* kv_v = nullptr;
++    int kv_max_ctx = 0; // rows per lane in the allocated KV cache
++    int kv_lanes = 0;   // number of independent KV lanes (1 for the serial path)
++
++    // Cached batched (multi-lane) decode graph, keyed on (lanes, Lk).
++    ggml_cgraph* cached_batch_gf = nullptr;
++    ggml_context* cached_batch_ctx = nullptr;
++    std::vector<uint8_t> cached_batch_meta;
++    int cached_batch_lanes = 0;
++    int cached_batch_lk = 0;
++    ggml_gallocr_t batch_galloc = nullptr;
+ 
+     int n_threads = 4;
+ 
+@@ -895,6 +905,12 @@
+         ggml_gallocr_free(ctx->dec_galloc);
+     if (ctx->argmax_galloc)
+         ggml_gallocr_free(ctx->argmax_galloc);
++    if (ctx->batch_galloc)
++        ggml_gallocr_free(ctx->batch_galloc);
++    if (ctx->cached_dec_ctx)
++        ggml_free(ctx->cached_dec_ctx);
++    if (ctx->cached_batch_ctx)
++        ggml_free(ctx->cached_batch_ctx);
+     if (ctx->sched)
+         ggml_backend_sched_free(ctx->sched);
+     if (ctx->kv_buf)
+@@ -2357,15 +2373,59 @@
+     return result;
+ }
+ 
+-extern "C" bool granite_speech_kv_init(struct granite_speech_context* ctx, int max_ctx) {
+-    if (!ctx || max_ctx <= 0)
++// Free the KV cache and every decode graph that references its tensors.
++static void granite_kv_cache_free(granite_speech_context* ctx) {
++    if (ctx->cached_batch_ctx) {
++        ggml_free(ctx->cached_batch_ctx);
++        ctx->cached_batch_ctx = nullptr;
++    }
++    ctx->cached_batch_gf = nullptr;
++    ctx->cached_batch_lanes = 0;
++    ctx->cached_batch_lk = 0;
++    ctx->cached_batch_meta.assign(ctx->cached_batch_meta.size(), 0);
++    if (ctx->batch_galloc) {
++        ggml_gallocr_free(ctx->batch_galloc);
++        ctx->batch_galloc = nullptr;
++    }
++    if (ctx->cached_dec_ctx) {
++        ggml_free(ctx->cached_dec_ctx);
++        ctx->cached_dec_ctx = nullptr;
++    }
++    ctx->cached_dec_gf = nullptr;
++    ctx->cached_argmax_gf = nullptr;
++    ctx->cached_dec_bucket = 0;
++    if (ctx->dec_galloc) {
++        ggml_gallocr_free(ctx->dec_galloc);
++        ctx->dec_galloc = nullptr;
++    }
++    if (ctx->argmax_galloc) {
++        ggml_gallocr_free(ctx->argmax_galloc);
++        ctx->argmax_galloc = nullptr;
++    }
++    if (ctx->kv_buf) {
++        ggml_backend_buffer_free(ctx->kv_buf);
++        ctx->kv_buf = nullptr;
++    }
++    if (ctx->kv_ctx) {
++        ggml_free(ctx->kv_ctx);
++        ctx->kv_ctx = nullptr;
++    }
++    ctx->kv_k = nullptr;
++    ctx->kv_v = nullptr;
++    ctx->kv_max_ctx = 0;
++    ctx->kv_lanes = 0;
++}
++
++extern "C" bool granite_speech_kv_init_batched(struct granite_speech_context* ctx, int max_ctx, int n_lanes) {
++    if (!ctx || max_ctx <= 0 || n_lanes <= 0)
+         return false;
+-    // Idempotent: same per-chunk re-init pattern as voxtral4b (issue
+-    // #54). Without this guard, the per-transcribe call in
+-    // crispasr_backend_granite leaks the entire KV backend buffer
+-    // every chunk.
+-    if (ctx->kv_k)
++    // Idempotent for the same geometry; reallocate if the lane count or row
++    // capacity changed (e.g. switching between serial 1x4096 and 4-lane batch
++    // decode). Graphs referencing the old KV tensors are dropped with it.
++    if (ctx->kv_k && ctx->kv_max_ctx == max_ctx && ctx->kv_lanes == n_lanes)
+         return true;
++    if (ctx->kv_k)
++        granite_kv_cache_free(ctx);
+     const auto& hp = ctx->model.hparams;
+     const int hd = (int)hp.llm_head_dim;
+     const int n_kv = (int)hp.llm_n_kv_heads;
+@@ -2376,8 +2436,12 @@
+     // PLAN #60e + #69e: per-half KV dtype. CRISPASR_KV_QUANT sets both,
+     // CRISPASR_KV_QUANT_{K,V} override per half. Default f16/f16.
+     const auto kv_pair = core_attn::kv_dtype_pair_from_env("granite_speech");
+-    ctx->kv_k = ggml_new_tensor_4d(ctx->kv_ctx, kv_pair.k, hd, max_ctx, n_kv, nl);
+-    ctx->kv_v = ggml_new_tensor_4d(ctx->kv_ctx, kv_pair.v, hd, max_ctx, n_kv, nl);
++    // Lanes share the ne2 axis: slot = lane * n_kv + kv_head. That keeps each
++    // lane's n_kv heads contiguous for the per-lane prefill views and makes the
++    // whole (hd, max_ctx, n_kv, n_lanes) batch view of a layer contiguous for
++    // the batched decode graph.
++    ctx->kv_k = ggml_new_tensor_4d(ctx->kv_ctx, kv_pair.k, hd, max_ctx, n_kv * n_lanes, nl);
++    ctx->kv_v = ggml_new_tensor_4d(ctx->kv_ctx, kv_pair.v, hd, max_ctx, n_kv * n_lanes, nl);
+     // Size the backend buffer from actual ggml_nbytes (was hardcoded F16
+     // byte count, which over-allocated for quant types).
+     const size_t k_size = ggml_nbytes(ctx->kv_k);
+@@ -2388,13 +2452,20 @@
+     char* base = (char*)ggml_backend_buffer_get_base(ctx->kv_buf);
+     ggml_backend_tensor_alloc(ctx->kv_buf, ctx->kv_k, base);
+     ggml_backend_tensor_alloc(ctx->kv_buf, ctx->kv_v, base + k_size);
++    ctx->kv_max_ctx = max_ctx;
++    ctx->kv_lanes = n_lanes;
+ 
+     if (ctx->params.verbosity >= 1)
+-        fprintf(stderr, "granite_speech: kv cache %.0f MiB k=%s v=%s (on %s)\n", (k_size + v_size) / 1048576.0,
+-                ggml_type_name(kv_pair.k), ggml_type_name(kv_pair.v), kv_backend == ctx->backend_cpu ? "cpu" : "gpu");
++        fprintf(stderr, "granite_speech: kv cache %.0f MiB k=%s v=%s (on %s) lanes=%d rows=%d\n",
++                (k_size + v_size) / 1048576.0, ggml_type_name(kv_pair.k), ggml_type_name(kv_pair.v),
++                kv_backend == ctx->backend_cpu ? "cpu" : "gpu", n_lanes, max_ctx);
+     return true;
+ }
+ 
++extern "C" bool granite_speech_kv_init(struct granite_speech_context* ctx, int max_ctx) {
++    return granite_speech_kv_init_batched(ctx, max_ctx, 1);
++}
++
+ extern "C" void granite_speech_kv_reset(struct granite_speech_context* ctx) {
+     if (ctx && ctx->kv_buf)
+         ggml_backend_buffer_clear(ctx->kv_buf, 0);
+@@ -2404,7 +2475,7 @@
+ // Granite LLM graph (40 layers, GQA 16/4, μP multipliers)
+ // ===========================================================================
+ 
+-static ggml_cgraph* granite_build_llm_kv(granite_speech_context* ctx, int n_past, int n_tokens) {
++static ggml_cgraph* granite_build_llm_kv(granite_speech_context* ctx, int n_past, int n_tokens, int lane = -1) {
+     const auto& m = ctx->model;
+     const auto& hp = m.hparams;
+     const int d = (int)hp.llm_d_model; // 2048
+@@ -2449,7 +2520,21 @@
+                       b.ffn_norm_w,  b.ffn_gate_w, b.ffn_up_w, b.ffn_down_w};
+     }
+ 
+-    ggml_tensor* cur = core_granite_llm::build_decoder(ctx0, gf, embeds, positions, causal_mask, ctx->kv_k, ctx->kv_v,
++    // lane >= 0 selects one lane's contiguous n_kv-head slice of the shared
++    // multi-lane cache (layout: rows per lane, slot = lane * n_kv + kv_head).
++    ggml_tensor* kv_k_use = ctx->kv_k;
++    ggml_tensor* kv_v_use = ctx->kv_v;
++    if (lane >= 0) {
++        const int n_kv = (int)hp.llm_n_kv_heads;
++        const int hd = (int)hp.llm_head_dim;
++        const size_t off = (size_t)lane * n_kv * ctx->kv_k->nb[2];
++        kv_k_use = ggml_view_4d(ctx0, ctx->kv_k, hd, ctx->kv_max_ctx, n_kv, n_layers, ctx->kv_k->nb[1],
++                                ctx->kv_k->nb[2], ctx->kv_k->nb[3], off);
++        kv_v_use = ggml_view_4d(ctx0, ctx->kv_v, hd, ctx->kv_max_ctx, n_kv, n_layers, ctx->kv_v->nb[1],
++                                ctx->kv_v->nb[2], ctx->kv_v->nb[3], off);
++    }
++
++    ggml_tensor* cur = core_granite_llm::build_decoder(ctx0, gf, embeds, positions, causal_mask, kv_k_use, kv_v_use,
+                                                        n_past, blocks, m.llm.output_norm_w, llm_hp, /*is_causal*/ true);
+ 
+     // LM head (separate, not tied) with μP logits scaling
+@@ -2470,8 +2555,8 @@
+ static float* granite_run_bucket_decode(granite_speech_context* ctx, const float* input_embed, int n_past,
+                                         int bucket_len);
+ 
+-extern "C" float* granite_speech_run_llm_kv(struct granite_speech_context* ctx, const float* inputs_embeds,
+-                                            int n_tokens, int n_past, int* out_n_tokens, int* out_vocab_size) {
++static float* granite_run_llm_kv_impl(struct granite_speech_context* ctx, const float* inputs_embeds, int n_tokens,
++                                      int n_past, int lane, int* out_n_tokens, int* out_vocab_size) {
+     if (!ctx || !inputs_embeds || n_tokens <= 0)
+         return nullptr;
+     const auto& hp = ctx->model.hparams;
+@@ -2483,7 +2568,7 @@
+ 
+     // Single-token decode with a configured bucket reuses the cached graph
+     // (CUDA-graph capture). Prefill and no-bucket fall through to the rebuild path.
+-    if (n_tokens == 1 && ctx->dec_bucket_len > 0 && n_past < ctx->dec_bucket_len) {
++    if (lane < 0 && n_tokens == 1 && ctx->dec_bucket_len > 0 && n_past < ctx->dec_bucket_len) {
+         float* r = granite_run_bucket_decode(ctx, inputs_embeds, n_past, ctx->dec_bucket_len);
+         if (r) {
+             if (out_n_tokens)
+@@ -2510,7 +2595,7 @@
+                     mask[(size_t)q * Lk + k] = neg_inf;
+     }
+ 
+-    ggml_cgraph* gf = granite_build_llm_kv(ctx, n_past, n_tokens);
++    ggml_cgraph* gf = granite_build_llm_kv(ctx, n_past, n_tokens, lane);
+     ggml_backend_sched_reset(ctx->sched);
+     if (!ggml_backend_sched_alloc_graph(ctx->sched, gf))
+         return nullptr;
+@@ -2589,6 +2674,18 @@
+     return result;
+ }
+ 
++extern "C" float* granite_speech_run_llm_kv(struct granite_speech_context* ctx, const float* inputs_embeds,
++                                            int n_tokens, int n_past, int* out_n_tokens, int* out_vocab_size) {
++    return granite_run_llm_kv_impl(ctx, inputs_embeds, n_tokens, n_past, -1, out_n_tokens, out_vocab_size);
++}
++
++extern "C" float* granite_speech_run_llm_kv_lane(struct granite_speech_context* ctx, const float* inputs_embeds,
++                                                 int n_tokens, int n_past, int lane, int* out_vocab_size) {
++    if (!ctx || lane < 0 || lane >= ctx->kv_lanes)
++        return nullptr;
++    return granite_run_llm_kv_impl(ctx, inputs_embeds, n_tokens, n_past, lane, nullptr, out_vocab_size);
++}
++
+ // Decide once whether the bucket decode uses the raw-gallocr allocate-once path
+ // (no per-step sched reset+alloc) instead of the sched. Enabled when the whole
+ // decode graph runs on a single GPU/CPU backend that has no CUDA-graph capture:
+@@ -3014,6 +3111,256 @@
+     return out;
+ }
+ 
++
++// ===========================================================================
++// Multi-lane (cross-chunk) batched decode.
++//
++// One decode step for M independent chunks at once: the 40-layer Granite
++// backbone runs with T = M so every projection/FFN matmul reads its weights
++// once and computes M tokens (HTP routes it to the HMX matrix engine instead
++// of the single-row HVX path). Each lane keeps its own KV rows; the cache is
++// laid out (hd, max_ctx, n_kv * M, n_layers) with slot = lane * n_kv + kv, so
++// when max_ctx is the fixed decode bucket Lk, one layer's (hd, Lk, n_kv, M)
++// KV view is fully contiguous and the GQA attention is a single batched
++// 4-dim mul_mat + soft_max + mul_mat per layer. No flash_attn_ext here — the
++// HTP flash kernel ignores the ne[3] batch dimension.
++// ===========================================================================
++extern "C" bool granite_speech_batch_decode_ready(struct granite_speech_context* ctx) {
++    if (!ctx)
++        return false;
++    const auto& hp = ctx->model.hparams;
++    if (hp.llm_n_heads <= 0 || hp.llm_n_kv_heads <= 0 || hp.llm_n_heads % hp.llm_n_kv_heads != 0)
++        return false;
++    if (const char* e = crispasr_env::get("CRISPASR_GRANITE_BATCH_DECODE"))
++        if (e[0] == '0')
++            return false;
++    const auto kvp = core_attn::kv_dtype_pair_from_env("granite_speech");
++    if (ggml_is_quantized(kvp.k) || ggml_is_quantized(kvp.v))
++        return false;
++    return true;
++}
++
++static ggml_cgraph* granite_build_llm_batched(granite_speech_context* ctx, int M) {
++    const int Lk = ctx->kv_max_ctx;
++    if (ctx->cached_batch_gf && ctx->cached_batch_lanes == M && ctx->cached_batch_lk == Lk)
++        return ctx->cached_batch_gf;
++    if (ctx->cached_batch_ctx) {
++        ggml_free(ctx->cached_batch_ctx);
++        ctx->cached_batch_ctx = nullptr;
++        ctx->cached_batch_gf = nullptr;
++    }
++    if (ctx->batch_galloc) {
++        ggml_gallocr_free(ctx->batch_galloc);
++        ctx->batch_galloc = nullptr;
++    }
++
++    const auto& m = ctx->model;
++    const auto& hp = m.hparams;
++    const int d = (int)hp.llm_d_model;
++    const int n_layers = (int)hp.llm_n_layers;
++    const int n_q = (int)hp.llm_n_heads;
++    const int n_kv = (int)hp.llm_n_kv_heads;
++    const int hd = (int)hp.llm_head_dim;
++    const int grp = n_q / n_kv;
++    const int S = n_kv * M;
++
++    ctx->cached_batch_meta.assign(ggml_tensor_overhead() * 16384 + ggml_graph_overhead_custom(16384, false), 0);
++    ggml_init_params ip = {ctx->cached_batch_meta.size(), ctx->cached_batch_meta.data(), true};
++    ctx->cached_batch_ctx = ggml_init(ip);
++    ggml_context* ctx0 = ctx->cached_batch_ctx;
++    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
++
++    ggml_tensor* embeds = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, M);
++    ggml_set_name(embeds, "inputs_embeds");
++    ggml_set_input(embeds);
++
++    ggml_tensor* positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, M);
++    ggml_set_name(positions, "positions");
++    ggml_set_input(positions);
++
++    // (Lk, M) f16 mask broadcast across grp*n_kv columns of the 2D scores view.
++    ggml_tensor* mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, (int64_t)M * n_q);
++    ggml_set_name(mask, "batch_mask");
++    ggml_set_input(mask);
++
++    // Per-slot KV row index: idx[s] = positions[s / n_kv], s = lane*n_kv + kv.
++    ggml_tensor* kv_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, S);
++    ggml_set_name(kv_idx, "batch_kv_idx");
++    ggml_set_input(kv_idx);
++
++    core_granite_llm::Hparams llm_hp = {};
++    llm_hp.n_layers = n_layers;
++    llm_hp.d_model = d;
++    llm_hp.n_heads = n_q;
++    llm_hp.n_kv_heads = n_kv;
++    llm_hp.head_dim = hd;
++    llm_hp.rms_eps = hp.llm_rms_eps;
++    llm_hp.rope_theta = hp.llm_rope_theta;
++    llm_hp.rope = hp.llm_rope;
++    llm_hp.embedding_multiplier = hp.embedding_multiplier;
++    llm_hp.attention_multiplier = hp.attention_multiplier;
++    llm_hp.residual_multiplier = hp.residual_multiplier;
++    const auto kvp_rope = core_granite_llm::attention_params(llm_hp);
++
++    ggml_tensor* cur = ggml_scale(ctx0, embeds, hp.embedding_multiplier);
++
++    for (int il = 0; il < n_layers; il++) {
++        const auto& b = m.llm.blocks[il];
++        ggml_tensor* residual = cur;
++
++        cur = ggml_rms_norm(ctx0, cur, hp.llm_rms_eps);
++        cur = ggml_mul(ctx0, cur, b.attn_norm_w);
++
++        ggml_tensor* Q = ggml_mul_mat(ctx0, b.attn_q_w, cur); // (n_q*hd, M)
++        ggml_tensor* K = ggml_mul_mat(ctx0, b.attn_k_w, cur); // (n_kv*hd, M)
++        ggml_tensor* V = ggml_mul_mat(ctx0, b.attn_v_w, cur); // (n_kv*hd, M)
++
++        Q = ggml_reshape_3d(ctx0, Q, hd, n_q, M);
++        K = ggml_reshape_3d(ctx0, K, hd, n_kv, M);
++        V = ggml_reshape_3d(ctx0, V, hd, n_kv, M);
++
++        Q = ggml_rope_ext(ctx0, Q, positions, nullptr, hd, kvp_rope.rope_type, kvp_rope.n_ctx_orig, kvp_rope.rope_theta,
++                          kvp_rope.rope_freq_scale, kvp_rope.rope_ext_factor, kvp_rope.rope_attn_factor,
++                          kvp_rope.rope_beta_fast, kvp_rope.rope_beta_slow);
++        K = ggml_rope_ext(ctx0, K, positions, nullptr, hd, kvp_rope.rope_type, kvp_rope.n_ctx_orig, kvp_rope.rope_theta,
++                          kvp_rope.rope_freq_scale, kvp_rope.rope_ext_factor, kvp_rope.rope_attn_factor,
++                          kvp_rope.rope_beta_fast, kvp_rope.rope_beta_slow);
++        Q = ggml_cont(ctx0, Q);
++        K = ggml_cont(ctx0, K);
++        V = ggml_cont(ctx0, V);
++
++        // Write the M new K/V rows into the per-lane slots: flatten
++        // (n_kv, M) into the single slot axis S = n_kv*M so slot s is
++        // lane*n_kv + kv.
++        ggml_tensor* K3 = ggml_reshape_3d(ctx0, K, hd, 1, S);
++        ggml_tensor* V3 = ggml_reshape_3d(ctx0, V, hd, 1, S);
++        ggml_tensor* k_layer =
++            ggml_view_3d(ctx0, ctx->kv_k, hd, Lk, S, ctx->kv_k->nb[1], ctx->kv_k->nb[2], (size_t)il * ctx->kv_k->nb[3]);
++        ggml_tensor* v_layer =
++            ggml_view_3d(ctx0, ctx->kv_v, hd, Lk, S, ctx->kv_v->nb[1], ctx->kv_v->nb[2], (size_t)il * ctx->kv_v->nb[3]);
++        ggml_tensor* sr_k = ggml_set_rows(ctx0, k_layer, K3, kv_idx);
++        ggml_tensor* sr_v = ggml_set_rows(ctx0, v_layer, V3, kv_idx);
++        ggml_build_forward_expand(gf, sr_k);
++        ggml_build_forward_expand(gf, sr_v);
++
++        // Contiguous (hd, Lk, n_kv, M) views over this layer's cache slice.
++        ggml_tensor* k_read =
++            ggml_view_4d(ctx0, sr_k, hd, Lk, n_kv, M, ctx->kv_k->nb[1], ctx->kv_k->nb[2], (size_t)n_kv * ctx->kv_k->nb[2], 0);
++        ggml_tensor* v_read =
++            ggml_view_4d(ctx0, sr_v, hd, Lk, n_kv, M, ctx->kv_v->nb[1], ctx->kv_v->nb[2], (size_t)n_kv * ctx->kv_v->nb[2], 0);
++
++        // Q heads: n_q = n_kv * grp; reshape to (hd, grp, n_kv, M) with head
++        // index = kv * grp + j (matches cache slot grouping).
++        ggml_tensor* Q4 = ggml_reshape_4d(ctx0, Q, hd, grp, n_kv, M);
++
++        // scores = K^T Q : (Lk, grp, n_kv, M)
++        ggml_tensor* scores = ggml_mul_mat(ctx0, k_read, Q4);
++        ggml_tensor* s2 = ggml_reshape_2d(ctx0, scores, Lk, (int64_t)grp * n_kv * M);
++        s2 = ggml_soft_max_ext(ctx0, s2, mask, hp.attention_multiplier, 0.0f);
++        ggml_tensor* scores4 = ggml_reshape_4d(ctx0, s2, Lk, grp, n_kv, M);
++
++        ggml_tensor* Vt = ggml_cont(ctx0, ggml_permute(ctx0, v_read, 1, 0, 2, 3)); // (Lk, hd, n_kv, M)
++        ggml_tensor* attn = ggml_mul_mat(ctx0, Vt, scores4);                       // (hd, grp, n_kv, M)
++        attn = ggml_cont(ctx0, attn);
++        attn = ggml_reshape_2d(ctx0, attn, (int64_t)hd * n_q, M);
++
++        ggml_tensor* out = ggml_mul_mat(ctx0, b.attn_out_w, attn);
++        cur = ggml_add(ctx0, residual, ggml_scale(ctx0, out, hp.residual_multiplier));
++
++        residual = cur;
++        cur = ggml_rms_norm(ctx0, cur, hp.llm_rms_eps);
++        cur = ggml_mul(ctx0, cur, b.ffn_norm_w);
++        cur = core_ffn::swiglu(ctx0, cur, b.ffn_gate_w, b.ffn_up_w, b.ffn_down_w);
++        cur = ggml_add(ctx0, residual, ggml_scale(ctx0, cur, hp.residual_multiplier));
++    }
++
++    cur = ggml_rms_norm(ctx0, cur, hp.llm_rms_eps);
++    cur = ggml_mul(ctx0, cur, m.llm.output_norm_w);
++    cur = ggml_mul_mat(ctx0, m.llm.output_w, cur);
++    cur = ggml_scale(ctx0, cur, 1.0f / hp.logits_scaling);
++
++    ggml_set_name(cur, "logits");
++    ggml_build_forward_expand(gf, cur);
++
++    ctx->cached_batch_gf = gf;
++    ctx->cached_batch_lanes = M;
++    ctx->cached_batch_lk = Lk;
++    return gf;
++}
++
++extern "C" float* granite_speech_run_llm_kv_batched(struct granite_speech_context* ctx, const float* inputs_embeds,
++                                                    int n_lanes, const int32_t* positions, int* out_vocab_size) {
++    if (!ctx || !inputs_embeds || !positions || n_lanes <= 0 || ctx->kv_lanes != n_lanes)
++        return nullptr;
++    const auto& hp = ctx->model.hparams;
++    const int d = (int)hp.llm_d_model;
++    const int vocab = (int)hp.llm_vocab_size;
++    const int n_q = (int)hp.llm_n_heads;
++    const int n_kv = (int)hp.llm_n_kv_heads;
++    const int Lk = ctx->kv_max_ctx;
++    for (int i = 0; i < n_lanes; i++)
++        if (positions[i] < 0 || positions[i] >= Lk)
++            return nullptr;
++
++    ggml_cgraph* gf = granite_build_llm_batched(ctx, n_lanes);
++    const bool use_ga = granite_dec_use_gallocr(ctx);
++    if (use_ga) {
++        if (!ctx->batch_galloc) {
++            ctx->batch_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(ctx->backend));
++            if (!ctx->batch_galloc || !ggml_gallocr_alloc_graph(ctx->batch_galloc, gf)) {
++                if (ctx->batch_galloc) {
++                    ggml_gallocr_free(ctx->batch_galloc);
++                    ctx->batch_galloc = nullptr;
++                }
++                return nullptr;
++            }
++        }
++    } else {
++        ggml_backend_sched_reset(ctx->sched);
++        if (!ggml_backend_sched_alloc_graph(ctx->sched, gf))
++            return nullptr;
++    }
++
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "inputs_embeds"), inputs_embeds, 0,
++                            (size_t)d * n_lanes * sizeof(float));
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "positions"), positions, 0,
++                            (size_t)n_lanes * sizeof(int32_t));
++
++    const int cols = n_lanes * n_q;
++    ctx->dec_mask_buf.assign((size_t)Lk * cols * sizeof(ggml_fp16_t), 0);
++    ggml_fp16_t* pmask = (ggml_fp16_t*)ctx->dec_mask_buf.data();
++    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
++    const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
++    for (int lane = 0; lane < n_lanes; lane++) {
++        const int32_t pos = positions[lane];
++        for (int c = 0; c < n_q; c++) {
++            const int col = lane * n_q + c;
++            for (int k = 0; k < Lk; k++)
++                pmask[(size_t)col * Lk + k] = (k <= pos) ? zero : neg_inf;
++        }
++    }
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "batch_mask"), pmask, 0, ctx->dec_mask_buf.size());
++
++    std::vector<int32_t> idx((size_t)n_kv * n_lanes);
++    for (int s = 0; s < n_kv * n_lanes; s++)
++        idx[s] = positions[s / n_kv];
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "batch_kv_idx"), idx.data(), 0,
++                            idx.size() * sizeof(int32_t));
++
++    const ggml_status st = use_ga ? ggml_backend_graph_compute(ctx->backend, gf)
++                                  : core_sched_prof::compute(ctx->sched, gf, "granite-speech");
++    if (st != GGML_STATUS_SUCCESS)
++        return nullptr;
++    ggml_tensor* logits_t = ggml_graph_get_tensor(gf, "logits");
++    float* result = (float*)malloc((size_t)vocab * n_lanes * sizeof(float));
++    if (!result)
++        return nullptr;
++    ggml_backend_tensor_get(logits_t, result, 0, (size_t)vocab * n_lanes * sizeof(float));
++    if (out_vocab_size)
++        *out_vocab_size = vocab;
++    return result;
++}
++
+ extern "C" float* granite_speech_embed_tokens(struct granite_speech_context* ctx, const int32_t* input_ids,
+                                               int n_tokens) {
+     if (!ctx || !input_ids || n_tokens <= 0)
+diff --git a/examples/cli/crispasr_backend.h b/examples/cli/crispasr_backend.h
+index 9ea1f3b4b..0e9eade90 100644
+--- a/examples/cli/crispasr_backend.h
++++ b/examples/cli/crispasr_backend.h
+@@ -186,6 +186,27 @@ public:
+     virtual std::vector<crispasr_segment> transcribe(const float* samples, int n_samples, int64_t t_offset_cs,
+                                                      const whisper_params& params) = 0;
+ 
++    // ---- Optional multi-slice batched transcribe ----
++    // Lets a backend process a group of independent slices together (e.g.
++    // granite decodes up to 4 chunks per LLM step so HTP matmuls run with
++    // T=4 instead of T=1). The dispatcher only calls transcribe_batch() in the
++    // sequential path and treats each returned entry exactly like transcribe().
++    struct crispasr_batch_item {
++        const float* samples = nullptr;
++        int n_samples = 0;
++        int64_t t_offset_cs = 0;
++    };
++    virtual bool supports_batch_transcribe() const { return false; }
++    virtual int batch_transcribe_max_items() const { return 1; }
++    virtual std::vector<std::vector<crispasr_segment>> transcribe_batch(
++        const std::vector<crispasr_batch_item>& items, const whisper_params& params) {
++        std::vector<std::vector<crispasr_segment>> out;
++        out.reserve(items.size());
++        for (const auto& it : items)
++            out.push_back(transcribe(it.samples, it.n_samples, it.t_offset_cs, params));
++        return out;
++    }
++
+     // Optional per-frame dense CTC grid captured by the most recent transcribe()
+     // when params.return_logits is true. Backends that do not produce a dense
+     // CTC grid return nullptr. The pointer is owned by the backend and valid
+diff --git a/examples/cli/crispasr_backend_granite.cpp b/examples/cli/crispasr_backend_granite.cpp
+index 30133c507..c0c4d3bbd 100644
+--- a/examples/cli/crispasr_backend_granite.cpp
++++ b/examples/cli/crispasr_backend_granite.cpp
+@@ -85,6 +85,143 @@ public:
+         return true;
+     }
+ 
++    // Build the chat-template prompt pieces for the current params/model.
++    // Shared by transcribe() and transcribe_batch() so both take the same
++    // template/instruction path.
++    void build_prompt_ids(const whisper_params& params, std::vector<int32_t>& prefix_ids,
++                          std::vector<int32_t>& suffix_ids, int& audio_tok, int& eos_tok) {
++audio_tok = granite_speech_audio_token_id(ctx_);
++eos_tok = granite_speech_eos_token_id(ctx_);
++const int vocab_sz = granite_speech_vocab_size(ctx_);
++if (audio_tok < 0)
++    audio_tok = kLegacyAudioTok4;
++if (eos_tok < 0)
++    eos_tok = kLegacyEos4;
++(void)vocab_sz;
++
++auto iso_to_eng = [](const std::string& c) -> std::string { return crispasr_iso_to_english_lang(c); };
++
++// ---- User instruction (mode-specific), shared by both chat templates ----
++//
++// The PLUS variant emits native word timestamps ([T:N] tags, N =
++// end-time centiseconds mod 1000) and speaker tags when asked, using the
++// exact instruction strings from the model card
++// (ibm-granite/granite-speech-4.1-2b-plus).
++const bool is_plus = granite_speech_is_plus(ctx_);
++const bool want_saa = is_plus && params.diarize;
++const bool want_ts = is_plus && (params.output_wts || params.output_jsn_full || params.max_len > 0 ||
++                                 params.output_srt || params.output_vtt || params.split_on_punct);
++std::string user_content;
++if (want_saa && want_ts) {
++    user_content = "Speaker attribution: Transcribe and denote who is speaking "
++                   "by adding [Speaker 1]: and [Speaker 2]: tags before speaker turns. "
++                   "After each word, add a timestamp tag showing the end time in "
++                   "centiseconds, e.g. hello [T:45] world [T:82]";
++} else if (want_saa) {
++    user_content = "Speaker attribution: Transcribe and denote who is speaking "
++                   "by adding [Speaker 1]: and [Speaker 2]: tags before speaker turns.";
++} else if (want_ts) {
++    user_content = "Timestamps: Transcribe the speech. After each word, add a timestamp "
++                   "tag showing the end time in centiseconds, e.g. hello [T:45] world [T:82]";
++} else if (!params.ask.empty()) {
++    user_content = params.ask;
++} else if (params.translate) {
++    const std::string tgt =
++        params.target_lang.empty() ? std::string("English") : iso_to_eng(params.target_lang);
++    user_content = "can you translate the speech to " + tgt + "?";
++} else if (!params.language.empty() && params.language != "auto") {
++    user_content = "can you transcribe the speech into " + iso_to_eng(params.language) + "?";
++}
++// Empty user_content ⇒ default plain ASR; each template supplies its own.
++
++// #205: keyword/biasing list (KWB). Appending the keywords to an
++// ASR-family instruction biases recognition toward them (model card:
++// "... Keywords: ..."). Skip for translation and fully-custom (--ask)
++// prompts, which are not ASR.
++if (!params.hotwords.empty() && params.ask.empty() && !params.translate) {
++    if (user_content.empty())
++        user_content = "can you transcribe the speech into a written format?";
++    user_content += " Keywords: " + params.hotwords;
++}
++
++// Chat-template selection.
++//
++// granite-4.0-1b was trained with a simple "USER: …\n ASSISTANT:"
++// format. granite-3.x AND granite-speech-4.1 (incl. the plus variant)
++// use the IBM Granite control-token scheme:
++//   <|start_of_role|>user<|end_of_role|>…<|end_of_text|>
++//   <|start_of_role|>assistant<|end_of_role|>
++//
++// #205: the plus model's timestamp / SAA instructions only work through
++// the control-token template — the legacy "USER:/ASSISTANT:" wrapper
++// makes it ignore the audio and loop ("thank you thank you ..."), even
++// though plain transcription survives the wrong wrapper. The
++// audio_token_index < 50000 heuristic catches granite-3.x; OR-in is_plus
++// so granite-speech-4.1-2b-plus (audio_token_index == 100352, same as
++// granite-4.0) also takes the control-token path.
++const bool use_v3_template = (audio_tok < 50000) || is_plus;
++
++prefix_ids.clear();
++        suffix_ids.clear();
++
++if (use_v3_template) {
++    // Runtime-tokenize the control-token template.
++    // granite_speech_tokenize() detects <|...|> markers and emits their
++    // vocab id directly.
++    // Full control-token chat template, byte-for-byte what
++    // transformers' apply_chat_template() emits for these models — the
++    // default system turn is ALWAYS present (verified against
++    // ibm-granite/granite-speech-4.1-2b-plus). Omitting it leaves the
++    // model in an undefined state on the demanding timestamp / SAA
++    // instructions (#205).
++    const std::string prefix_str = "<|start_of_role|>system<|end_of_role|>You are a helpful assistant. Please "
++                                   "ensure responses are professional, accurate, and safe.<|end_of_text|>\n"
++                                   "<|start_of_role|>user<|end_of_role|>";
++    const std::string instr = user_content.empty()
++                                  ? std::string("can you transcribe the speech into a written format?")
++                                  : user_content;
++    // #205: incremental decoding — params.prefix_text seeds the start of
++    // the assistant turn so the model continues from it (output is the
++    // continuation only). Model card: the SAA `prefix_text` field.
++    const std::string suffix_str =
++        instr + "<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>" + params.prefix_text;
++    int n = 0;
++    int32_t* a = granite_speech_tokenize(ctx_, prefix_str.c_str(), &n);
++    if (a && n > 0) {
++        prefix_ids.assign(a, a + n);
++        free(a);
++    } else if (a)
++        free(a);
++    a = granite_speech_tokenize(ctx_, suffix_str.c_str(), &n);
++    if (a && n > 0) {
++        suffix_ids.assign(a, a + n);
++        free(a);
++    } else if (a)
++        free(a);
++} else {
++    // granite-4.0/4.1-1b prompt: "USER: …\n ASSISTANT:"
++    prefix_ids.assign(kPrefix4, kPrefix4 + kNumPrefix4);
++    if (!user_content.empty() || !params.prefix_text.empty()) {
++        const std::string base = user_content.empty()
++                                     ? std::string("can you transcribe the speech into a written format?")
++                                     : user_content;
++        // prefix_text (#205) seeds the assistant turn for incremental decoding.
++        const std::string instr = core_granite_prompt::legacy_suffix(base, params.prefix_text);
++        int n = 0;
++        int32_t* a = granite_speech_tokenize(ctx_, instr.c_str(), &n);
++        if (a && n > 0) {
++            suffix_ids.assign(a, a + n);
++            free(a);
++        } else if (a)
++            free(a);
++    } else {
++        // Default plain ASR — use hardcoded kSuffix4 for granite-4.0
++        // compatibility (avoids whitespace-skip tokenization bug).
++        suffix_ids.assign(kSuffix4, kSuffix4 + kNumSuffix4);
++    }
++}
++    }
++
+     std::vector<crispasr_segment> transcribe(const float* samples, int n_samples, int64_t t_offset_cs,
+                                              const whisper_params& params) override {
+         std::vector<crispasr_segment> out;
+@@ -132,136 +269,13 @@ public:
+         //   3. Otherwise (granite-3.x, or granite-4.0 re-converted with
+         //      merges) re-tokenize the chat-template prefix + suffix at
+         //      runtime so the resulting ids match the model's vocab.
+-        int audio_tok = granite_speech_audio_token_id(ctx_);
+-        int eos_tok = granite_speech_eos_token_id(ctx_);
+-        const int vocab_sz = granite_speech_vocab_size(ctx_);
+-        if (audio_tok < 0)
+-            audio_tok = kLegacyAudioTok4;
+-        if (eos_tok < 0)
+-            eos_tok = kLegacyEos4;
+-        (void)vocab_sz;
+-
+-        auto iso_to_eng = [](const std::string& c) -> std::string { return crispasr_iso_to_english_lang(c); };
+-
+-        // ---- User instruction (mode-specific), shared by both chat templates ----
+-        //
+-        // The PLUS variant emits native word timestamps ([T:N] tags, N =
+-        // end-time centiseconds mod 1000) and speaker tags when asked, using the
+-        // exact instruction strings from the model card
+-        // (ibm-granite/granite-speech-4.1-2b-plus).
++        int audio_tok = 0, eos_tok = 0;
++        std::vector<int32_t> prefix_ids, suffix_ids;
++        build_prompt_ids(params, prefix_ids, suffix_ids, audio_tok, eos_tok);
+         const bool is_plus = granite_speech_is_plus(ctx_);
+         const bool want_saa = is_plus && params.diarize;
+         const bool want_ts = is_plus && (params.output_wts || params.output_jsn_full || params.max_len > 0 ||
+                                          params.output_srt || params.output_vtt || params.split_on_punct);
+-        std::string user_content;
+-        if (want_saa && want_ts) {
+-            user_content = "Speaker attribution: Transcribe and denote who is speaking "
+-                           "by adding [Speaker 1]: and [Speaker 2]: tags before speaker turns. "
+-                           "After each word, add a timestamp tag showing the end time in "
+-                           "centiseconds, e.g. hello [T:45] world [T:82]";
+-        } else if (want_saa) {
+-            user_content = "Speaker attribution: Transcribe and denote who is speaking "
+-                           "by adding [Speaker 1]: and [Speaker 2]: tags before speaker turns.";
+-        } else if (want_ts) {
+-            user_content = "Timestamps: Transcribe the speech. After each word, add a timestamp "
+-                           "tag showing the end time in centiseconds, e.g. hello [T:45] world [T:82]";
+-        } else if (!params.ask.empty()) {
+-            user_content = params.ask;
+-        } else if (params.translate) {
+-            const std::string tgt =
+-                params.target_lang.empty() ? std::string("English") : iso_to_eng(params.target_lang);
+-            user_content = "can you translate the speech to " + tgt + "?";
+-        } else if (!params.language.empty() && params.language != "auto") {
+-            user_content = "can you transcribe the speech into " + iso_to_eng(params.language) + "?";
+-        }
+-        // Empty user_content ⇒ default plain ASR; each template supplies its own.
+-
+-        // #205: keyword/biasing list (KWB). Appending the keywords to an
+-        // ASR-family instruction biases recognition toward them (model card:
+-        // "... Keywords: ..."). Skip for translation and fully-custom (--ask)
+-        // prompts, which are not ASR.
+-        if (!params.hotwords.empty() && params.ask.empty() && !params.translate) {
+-            if (user_content.empty())
+-                user_content = "can you transcribe the speech into a written format?";
+-            user_content += " Keywords: " + params.hotwords;
+-        }
+-
+-        // Chat-template selection.
+-        //
+-        // granite-4.0-1b was trained with a simple "USER: …\n ASSISTANT:"
+-        // format. granite-3.x AND granite-speech-4.1 (incl. the plus variant)
+-        // use the IBM Granite control-token scheme:
+-        //   <|start_of_role|>user<|end_of_role|>…<|end_of_text|>
+-        //   <|start_of_role|>assistant<|end_of_role|>
+-        //
+-        // #205: the plus model's timestamp / SAA instructions only work through
+-        // the control-token template — the legacy "USER:/ASSISTANT:" wrapper
+-        // makes it ignore the audio and loop ("thank you thank you ..."), even
+-        // though plain transcription survives the wrong wrapper. The
+-        // audio_token_index < 50000 heuristic catches granite-3.x; OR-in is_plus
+-        // so granite-speech-4.1-2b-plus (audio_token_index == 100352, same as
+-        // granite-4.0) also takes the control-token path.
+-        const bool use_v3_template = (audio_tok < 50000) || is_plus;
+-
+-        std::vector<int32_t> prefix_ids, suffix_ids;
+-
+-        if (use_v3_template) {
+-            // Runtime-tokenize the control-token template.
+-            // granite_speech_tokenize() detects <|...|> markers and emits their
+-            // vocab id directly.
+-            // Full control-token chat template, byte-for-byte what
+-            // transformers' apply_chat_template() emits for these models — the
+-            // default system turn is ALWAYS present (verified against
+-            // ibm-granite/granite-speech-4.1-2b-plus). Omitting it leaves the
+-            // model in an undefined state on the demanding timestamp / SAA
+-            // instructions (#205).
+-            const std::string prefix_str = "<|start_of_role|>system<|end_of_role|>You are a helpful assistant. Please "
+-                                           "ensure responses are professional, accurate, and safe.<|end_of_text|>\n"
+-                                           "<|start_of_role|>user<|end_of_role|>";
+-            const std::string instr = user_content.empty()
+-                                          ? std::string("can you transcribe the speech into a written format?")
+-                                          : user_content;
+-            // #205: incremental decoding — params.prefix_text seeds the start of
+-            // the assistant turn so the model continues from it (output is the
+-            // continuation only). Model card: the SAA `prefix_text` field.
+-            const std::string suffix_str =
+-                instr + "<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>" + params.prefix_text;
+-            int n = 0;
+-            int32_t* a = granite_speech_tokenize(ctx_, prefix_str.c_str(), &n);
+-            if (a && n > 0) {
+-                prefix_ids.assign(a, a + n);
+-                free(a);
+-            } else if (a)
+-                free(a);
+-            a = granite_speech_tokenize(ctx_, suffix_str.c_str(), &n);
+-            if (a && n > 0) {
+-                suffix_ids.assign(a, a + n);
+-                free(a);
+-            } else if (a)
+-                free(a);
+-        } else {
+-            // granite-4.0/4.1-1b prompt: "USER: …\n ASSISTANT:"
+-            prefix_ids.assign(kPrefix4, kPrefix4 + kNumPrefix4);
+-            if (!user_content.empty() || !params.prefix_text.empty()) {
+-                const std::string base = user_content.empty()
+-                                             ? std::string("can you transcribe the speech into a written format?")
+-                                             : user_content;
+-                // prefix_text (#205) seeds the assistant turn for incremental decoding.
+-                const std::string instr = core_granite_prompt::legacy_suffix(base, params.prefix_text);
+-                int n = 0;
+-                int32_t* a = granite_speech_tokenize(ctx_, instr.c_str(), &n);
+-                if (a && n > 0) {
+-                    suffix_ids.assign(a, a + n);
+-                    free(a);
+-                } else if (a)
+-                    free(a);
+-            } else {
+-                // Default plain ASR — use hardcoded kSuffix4 for granite-4.0
+-                // compatibility (avoids whitespace-skip tokenization bug).
+-                suffix_ids.assign(kSuffix4, kSuffix4 + kNumSuffix4);
+-            }
+-        }
+-
+         if (prefix_ids.empty() || suffix_ids.empty()) {
+             fprintf(stderr, "crispasr[granite]: tokenize failed — re-convert the GGUF "
+                             "with the newer models/convert-granite-speech-to-gguf.py "
+@@ -705,6 +719,241 @@ public:
+         return out;
+     }
+ 
++    bool supports_batch_transcribe() const override {
++        if (!ctx_)
++            return false;
++        if (!granite_speech_is_plus(ctx_))
++            return granite_speech_batch_decode_ready(ctx_);
++        return false;
++    }
++
++    int batch_transcribe_max_items() const override { return 4; }
++
++    std::vector<std::vector<crispasr_segment>> transcribe_batch(const std::vector<crispasr_batch_item>& items,
++                                                                const whisper_params& params) override {
++        std::vector<std::vector<crispasr_segment>> out(items.size());
++        if (!ctx_ || items.empty())
++            return out;
++        auto serial_all = [&]() {
++            std::vector<std::vector<crispasr_segment>> r;
++            r.reserve(items.size());
++            for (const auto& it : items)
++                r.push_back(transcribe(it.samples, it.n_samples, it.t_offset_cs, params));
++            return r;
++        };
++        const int M = (int)items.size();
++        if (M < 2 || !supports_batch_transcribe() || params.beam_size > 1 || params.diarize ||
++            params.temperature > 0.0f)
++            return serial_all();
++
++        struct lane_t {
++            const float* samples = nullptr;
++            int n_samples = 0;
++            int64_t t_offset_cs = 0;
++            float* proj = nullptr;
++            int proj_n = 0;
++            int proj_dim = 0;
++            std::vector<int32_t> prompt;
++            std::vector<int32_t> tokens;
++            std::vector<float> probs;
++        };
++        std::vector<lane_t> L(M);
++        bool ok = true;
++        int proj_dim = 0;
++        for (int i = 0; i < M && ok; i++) {
++            L[i].samples = items[i].samples;
++            L[i].n_samples = items[i].n_samples;
++            L[i].t_offset_cs = items[i].t_offset_cs;
++            int n_mels = 0, T_mel = 0;
++            float* mel = granite_speech_compute_mel(ctx_, L[i].samples, L[i].n_samples, &n_mels, &T_mel);
++            if (!mel) { ok = false; break; }
++            int N_enc = 0, enc_dim = 0;
++            float* enc = granite_speech_run_encoder(ctx_, mel, n_mels, T_mel, &N_enc, &enc_dim);
++            free(mel);
++            if (!enc) { ok = false; break; }
++            int N_proj = 0, p_dim = 0;
++            L[i].proj = granite_speech_run_projector(ctx_, enc, N_enc, enc_dim, &N_proj, &p_dim);
++            free(enc);
++            if (!L[i].proj) { ok = false; break; }
++            L[i].proj_n = N_proj;
++            L[i].proj_dim = p_dim;
++            if (i == 0)
++                proj_dim = p_dim;
++            else if (p_dim != proj_dim) {
++                ok = false;
++                break;
++            }
++        }
++        auto cleanup = [&]() {
++            for (auto& l : L) {
++                free(l.proj);
++                l.proj = nullptr;
++            }
++        };
++        if (!ok) {
++            cleanup();
++            return serial_all();
++        }
++
++        int audio_tok = 0, eos_tok = 0;
++        std::vector<int32_t> prefix_ids, suffix_ids;
++        build_prompt_ids(params, prefix_ids, suffix_ids, audio_tok, eos_tok);
++        if (prefix_ids.empty() || suffix_ids.empty()) {
++            cleanup();
++            return serial_all();
++        }
++
++        int max_prompt = 0;
++        for (int i = 0; i < M; i++) {
++            auto& p = L[i].prompt;
++            p.clear();
++            p.reserve(prefix_ids.size() + L[i].proj_n + suffix_ids.size());
++            p.insert(p.end(), prefix_ids.begin(), prefix_ids.end());
++            for (int k = 0; k < L[i].proj_n; k++)
++                p.push_back(audio_tok);
++            p.insert(p.end(), suffix_ids.begin(), suffix_ids.end());
++            max_prompt = std::max(max_prompt, (int)p.size());
++        }
++        const int max_new = params.max_new_tokens > 0 ? params.max_new_tokens : 200;
++        int Lk = max_prompt + max_new + 1;
++        if (Lk > 4096)
++            Lk = 4096;
++        Lk = ((Lk + 127) / 128) * 128;
++        if (Lk > 4096)
++            Lk = 4096;
++        if (Lk <= max_prompt || !granite_speech_kv_init_batched(ctx_, Lk, M)) {
++            cleanup();
++            return serial_all();
++        }
++
++        const int vocab = granite_speech_vocab_size(ctx_);
++        // Foreground the first token of each lane from its prefill logits.
++        bool dec_ok = true;
++        for (int i = 0; i < M && dec_ok; i++) {
++            auto& l = L[i];
++            const int n = (int)l.prompt.size();
++            float* emb = granite_speech_embed_tokens(ctx_, l.prompt.data(), n);
++            if (!emb) { dec_ok = false; break; }
++            std::memcpy(emb + (size_t)prefix_ids.size() * proj_dim, l.proj,
++                        (size_t)l.proj_n * proj_dim * sizeof(float));
++            free(l.proj);
++            l.proj = nullptr;
++            int v = 0;
++            float* logits = granite_speech_run_llm_kv_lane(ctx_, emb, n, 0, i, &v);
++            free(emb);
++            if (!logits) { dec_ok = false; break; }
++            int32_t first = core_greedy_decode::argmax(logits, v);
++            float p = core_greedy_decode::softmax_of(logits, v, first, logits[first]);
++            free(logits);
++            l.tokens.push_back(first);
++            l.probs.push_back(p);
++        }
++        if (!dec_ok) {
++            cleanup();
++            return serial_all();
++        }
++
++        struct lane_state {
++            int32_t last = 0;
++            int n_past = 0;
++            bool done = true;
++        };
++        std::vector<lane_state> st(M);
++        for (int i = 0; i < M; i++) {
++            st[i].last = L[i].tokens[0];
++            st[i].n_past = (int)L[i].prompt.size();
++            st[i].done = (st[i].last == eos_tok || (int)L[i].tokens.size() >= max_new || st[i].n_past >= Lk);
++        }
++        const int32_t dummy_id = 0;
++        std::vector<int32_t> ids((size_t)M), pos((size_t)M);
++        std::vector<float> embeds((size_t)M * proj_dim);
++        while (dec_ok) {
++            bool any = false;
++            for (int i = 0; i < M; i++) {
++                if (!st[i].done) {
++                    any = true;
++                    ids[i] = st[i].last;
++                    pos[i] = st[i].n_past;
++                } else {
++                    ids[i] = dummy_id;
++                    pos[i] = 0;
++                }
++            }
++            if (!any)
++                break;
++            float* e = granite_speech_embed_tokens(ctx_, ids.data(), M);
++            if (!e) { dec_ok = false; break; }
++            std::memcpy(embeds.data(), e, embeds.size() * sizeof(float));
++            free(e);
++            int v = 0;
++            float* logits = granite_speech_run_llm_kv_batched(ctx_, embeds.data(), M, pos.data(), &v);
++            if (!logits) { dec_ok = false; break; }
++            for (int i = 0; i < M; i++) {
++                if (st[i].done)
++                    continue;
++                float* lg = logits + (size_t)i * v;
++                int32_t nx = core_greedy_decode::argmax(lg, v);
++                float p = core_greedy_decode::softmax_of(lg, v, nx, lg[nx]);
++                L[i].tokens.push_back(nx);
++                L[i].probs.push_back(p);
++                st[i].last = nx;
++                st[i].n_past++;
++                if (nx == eos_tok || (int)L[i].tokens.size() >= max_new || st[i].n_past >= Lk)
++                    st[i].done = true;
++            }
++            free(logits);
++        }
++        cleanup();
++        if (!dec_ok)
++            return serial_all();
++
++        // Per-lane post-processing mirrored from the greedy tail of transcribe().
++        for (int i = 0; i < M; i++) {
++            auto& l = L[i];
++            std::vector<int32_t> text_ids;
++            text_ids.reserve(l.tokens.size());
++            for (int32_t id : l.tokens)
++                if (id != eos_tok)
++                    text_ids.push_back(id);
++            char* text = granite_speech_decode_tokens(ctx_, text_ids.data(), (int)text_ids.size());
++            crispasr_segment seg;
++            seg.t0 = l.t_offset_cs;
++            seg.t1 = l.t_offset_cs + (int64_t)((double)l.n_samples / 16000.0 * 100.0);
++            seg.text = text ? text : "";
++            if (text)
++                free(text);
++            while (!seg.text.empty() && (seg.text.front() == ' ' || seg.text.front() == '\n'))
++                seg.text.erase(seg.text.begin());
++            seg.text = core_ngram::fix_loops(seg.text);
++            seg.tokens.reserve(l.tokens.size());
++            for (size_t k = 0; k < l.tokens.size(); k++) {
++                if (l.tokens[k] == eos_tok)
++                    break;
++                crispasr_token ct;
++                ct.id = l.tokens[k];
++                ct.confidence = (k < l.probs.size()) ? l.probs[k] : -1.0f;
++                seg.tokens.push_back(std::move(ct));
++            }
++            {
++                std::vector<std::string> token_ids_str;
++                token_ids_str.reserve(seg.tokens.size());
++                for (const auto& t : seg.tokens)
++                    token_ids_str.push_back(std::to_string(t.id));
++                const std::vector<int> keep = core_ngram::fix_loops_keep_indices(token_ids_str);
++                if (keep.size() != seg.tokens.size()) {
++                    std::vector<crispasr_token> filtered;
++                    filtered.reserve(keep.size());
++                    for (int idx : keep)
++                        filtered.push_back(std::move(seg.tokens[idx]));
++                    seg.tokens = std::move(filtered);
++                }
++            }
++            out[i].push_back(std::move(seg));
++        }
++        (void)vocab;
++        return out;
++    }
++
+     void transcribe_streaming(const float* samples, int n_samples, int64_t t_offset_cs, const whisper_params& params,
+                               crispasr_stream_callback on_text) override {
+         if (!ctx_)
+diff --git a/examples/cli/crispasr_run.cpp b/examples/cli/crispasr_run.cpp
+index d71bafc30..f6db49b79 100644
+--- a/examples/cli/crispasr_run.cpp
++++ b/examples/cli/crispasr_run.cpp
+@@ -2132,6 +2132,37 @@ int process_one_input(CrispasrBackend& backend, const std::string& fname_inp, co
+                 process_slice(i, backend); // lone qualifying slice: nothing to overlap
+             i = j;
+         }
++    } else if (backend.supports_batch_transcribe() && slices.size() > 1 && !params.return_logits) {
++        // Batched slice processing: hand a group of slices to the backend so it
++        // can run one shared decode pass over them (granite: up to 4 chunks per
++        // LLM step). Results map 1:1 onto slices; post-processing per slice is
++        // identical to process_slice().
++        const int bsz = std::max(1, backend.batch_transcribe_max_items());
++        if (!params.no_prints)
++            fprintf(stderr, "crispasr: batch processing %zu slices with batch_size=%d\n", slices.size(), bsz);
++        for (size_t lo = 0; lo < slices.size(); lo += (size_t)bsz) {
++            const size_t hi = std::min(slices.size(), lo + (size_t)bsz);
++            std::vector<CrispasrBackend::crispasr_batch_item> items;
++            items.reserve(hi - lo);
++            for (size_t i = lo; i < hi; i++) {
++                int ext_start = 0, ext_end = 0;
++                int64_t ext_t0_cs = 0;
++                slice_ext_range(i, ext_start, ext_end, ext_t0_cs);
++                CrispasrBackend::crispasr_batch_item it;
++                it.samples = samples.data() + ext_start;
++                it.n_samples = ext_end - ext_start;
++                it.t_offset_cs = ext_t0_cs;
++                items.push_back(it);
++            }
++            auto results = backend.transcribe_batch(items, params);
++            for (size_t k = 0; k < hi - lo; k++) {
++                size_t i = lo + k;
++                if (k < results.size())
++                    finish_slice(i, std::move(results[k]), backend);
++                else
++                    process_slice(i, backend);
++            }
++        }
+     } else if (n_workers > 1 && slices.size() > 1) {
+         // Parallel slice processing with separate backend instances
+         if (!params.no_prints) {
+diff --git a/src/granite_speech.h b/src/granite_speech.h
+index ff4fa327c..8e78f9f00 100644
+--- a/src/granite_speech.h
++++ b/src/granite_speech.h
+@@ -63,6 +63,21 @@ float* granite_speech_run_projector(struct granite_speech_context* ctx, const fl
+ bool granite_speech_kv_init(struct granite_speech_context* ctx, int max_ctx);
+ void granite_speech_kv_reset(struct granite_speech_context* ctx);
+ 
++// Multi-lane (cross-chunk batched) decode. Each lane owns its own max_ctx-row
++// KV slice; up to n_lanes independent chunk prompts / decode streams share one
++// LLM forward pass so weight reads are amortised across the lanes.
++// Requires the default F16/F32 (non-quantised) KV cache and n_heads % n_kv_heads == 0.
++bool granite_speech_batch_decode_ready(struct granite_speech_context* ctx);
++bool granite_speech_kv_init_batched(struct granite_speech_context* ctx, int max_ctx, int n_lanes);
++// Prefill one lane (lane in [0, n_lanes)). Returns last-token logits (vocab,) F32.
++float* granite_speech_run_llm_kv_lane(struct granite_speech_context* ctx, const float* inputs_embeds, int n_tokens,
++                                      int n_past, int lane, int* out_vocab_size);
++// One batched decode step for n_lanes lanes. inputs_embeds is (n_lanes, d_model)
++// row-major, positions[lane] is the KV row to write (and RoPE position) for
++// that lane. Returns malloc'd logits (n_lanes * vocab) row-major.
++float* granite_speech_run_llm_kv_batched(struct granite_speech_context* ctx, const float* inputs_embeds,
++                                         int n_lanes, const int32_t* positions, int* out_vocab_size);
++
+ // Run LLM forward with KV cache. Returns last-token logits (vocab,) F32.
+ float* granite_speech_run_llm_kv(struct granite_speech_context* ctx, const float* inputs_embeds, int n_tokens,
+                                  int n_past, int* out_n_tokens, int* out_vocab_size);
