@@ -1,0 +1,88 @@
+diff --git a/src/kyutai_stt.cpp b/src/kyutai_stt.cpp
+index 24753ed13..aba5fd06d 100644
+--- a/src/kyutai_stt.cpp
++++ b/src/kyutai_stt.cpp
+@@ -786,6 +786,29 @@ static ggml_tensor* build_mimi_transformer(ggml_context* ctx, const std::vector<
+ // x: [mimi_dim, T] → integer codes [n_codebooks, T]
+ // This requires iterative compute (each codebook depends on residual from previous).
+ // Returns the codes as a flat int32 array.
++// Diagnostic: CRISPASR_KYUTAI_DUMP_CODES=1 prints a scale-tolerant hash of
++// the mimi projection output and the first RVQ frames, so the CPU (-ng) and
++// HTP runs of the same audio can be diffed line-by-line to tell whether the
++// mimi encoder or the LM decoder is producing different numbers.
++static bool kyutai_dump_enabled() {
++    static const bool v = [] {
++        const char* e = std::getenv("CRISPASR_KYUTAI_DUMP_CODES");
++        return e && e[0] == '1';
++    }();
++    return v;
++}
++
++// CRISPASR_KYUTAI_ENC_CPU=1 runs the whole mimi encoder graph on the CPU
++// backend while leaving the LM on HTP. Diagnostic and low-cost fallback:
++// the encoder is only ~8-10s and the HTP gain on it is small anyway.
++static bool kyutai_enc_cpu_enabled() {
++    static const bool v = [] {
++        const char* e = std::getenv("CRISPASR_KYUTAI_ENC_CPU");
++        return e && e[0] == '1';
++    }();
++    return v;
++}
++
+ static void rvq_encode_group(kyutai_stt_context* sctx, ggml_tensor* x_projected, const rvq_group& rvq, int n_codebooks,
+                              std::vector<std::vector<int32_t>>& out_codes, int T) {
+     auto& hp = sctx->model.hp;
+@@ -804,6 +827,16 @@ static void rvq_encode_group(kyutai_stt_context* sctx, ggml_tensor* x_projected,
+     int cdim = hp.codebook_dim;
+     std::vector<float> raw(cdim * T);
+     ggml_backend_tensor_get(x_projected, raw.data(), 0, cdim * T * sizeof(float));
++    if (kyutai_dump_enabled()) {
++        uint64_t h = 1469598103934665603ULL;
++        for (size_t i = 0; i < raw.size(); i++) {
++            int v = (int)lroundf(raw[i] * 1000.0f);
++            h ^= (uint64_t)(uint32_t)(v + 0x8000);
++            h *= 1099511628211ULL;
++        }
++        fprintf(stderr, "kyutai_stt: dump proj cdim=%d T=%d n_q=%d hash1000=%016llx first=%.5f %.5f %.5f %.5f\n", cdim, T,
++                n_codebooks, (unsigned long long)h, raw[0], raw[1], raw[2], raw[3]);
++    }
+ 
+     // Rearrange to frame-major: residual[t * cdim + d]
+     std::vector<float> residual(cdim * T);
+@@ -941,6 +974,12 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+ 
+     // Allocate and compute
+     ggml_backend_sched_reset(sctx->sched);
++    if (kyutai_enc_cpu_enabled() && sctx->backend_cpu && sctx->backend_cpu != sctx->backend) {
++        for (int i = 0; i < ggml_graph_n_nodes(gf); i++)
++            ggml_backend_sched_set_tensor_backend(sctx->sched, ggml_graph_node(gf, i), sctx->backend_cpu);
++        if (sctx->params.verbosity >= 1)
++            fprintf(stderr, "kyutai_stt: mimi encoder forced to CPU (%d nodes)\n", ggml_graph_n_nodes(gf));
++    }
+     if (!ggml_backend_sched_alloc_graph(sctx->sched, gf)) {
+         fprintf(stderr, "kyutai_stt: failed to alloc mimi encoder graph\n");
+         return false;
+@@ -983,6 +1022,23 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+     codes.clear();
+     rvq_encode_group(sctx, proj_first, m.rvq_first, hp.n_q_semantic, codes, T_frames);
+     rvq_encode_group(sctx, proj_rest, m.rvq_rest, hp.n_q_acoustic, codes, T_frames);
++    if (kyutai_dump_enabled()) {
++        uint64_t h = 1469598103934665603ULL;
++        for (const auto& cq : codes)
++            for (int32_t c : cq) {
++                h ^= (uint64_t)(uint32_t)c;
++                h *= 1099511628211ULL;
++            }
++        fprintf(stderr, "kyutai_stt: dump codes n_q=%zu T=%d hash=%016llx\n", codes.size(), T_frames,
++                (unsigned long long)h);
++        const int show = T_frames < 8 ? T_frames : 8;
++        for (size_t q = 0; q < codes.size() && q < 32; q++) {
++            fprintf(stderr, "kyutai_stt: dump codes q=%zu:", q);
++            for (int t = 0; t < show && t < (int)codes[q].size(); t++)
++                fprintf(stderr, " %d", codes[q][t]);
++            fprintf(stderr, "\n");
++        }
++    }
+ 
+     // Do NOT free — cached (§176s).
+     return true;
