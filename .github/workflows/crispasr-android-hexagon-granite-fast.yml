@@ -233,6 +233,21 @@ jobs:
           grep -q 'llm_prefill' src/granite_speech.cpp
           echo "granite projector batch patch applied on crispasr $(git rev-parse --short HEAD)"
 
+      - name: Apply granite plus segment timestamp patch
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/granite-plus-seg-ts.patch"
+          PATCH=/tmp/granite-plus-seg-ts.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_GRANITE_PLUS_SEG_TS' examples/cli/crispasr_backend_granite.cpp
+          grep -q 'plus_seg_ts' examples/cli/crispasr_backend_granite.cpp
+          echo "granite plus seg-ts patch applied on crispasr $(git rev-parse --short HEAD)"
+
       - name: Record upstream commits
         run: |
           echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
@@ -348,6 +363,9 @@ jobs:
                 printf "  CRISPASR_GRANITE_PROJ_BATCHED=0   回退到每窗口一张小图（A/B 对照）\n"
                 printf "  默认 1: 30s 块 100 个窗口一次 matmul，数值等价，省 ~0.3s/块\n"
                 printf "  CRISPASR_GRANITE_BENCH=1 新增 llm_prefill 阶段计时\n"
+                printf "\n granite-4.1-plus 段落级时间戳开关:\n"
+                printf "  CRISPASR_GRANITE_PLUS_SEG_TS=1   -osrt/-ojf/-ovtt 不再要求逐词 [T:N]（token 约 3x），\n"
+                printf "        每块输出一条段落级字幕（时间=该块音频范围），解码退回普通 ASR 速度\n"
               } > pkg/BUILD_INFO.txt
             '
 

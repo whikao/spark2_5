@@ -1,0 +1,50 @@
+diff --git a/examples/cli/crispasr_backend_granite.cpp b/examples/cli/crispasr_backend_granite.cpp
+index 30133c507..16f09f4b6 100644
+--- a/examples/cli/crispasr_backend_granite.cpp
++++ b/examples/cli/crispasr_backend_granite.cpp
+@@ -151,8 +151,15 @@ public:
+         // (ibm-granite/granite-speech-4.1-2b-plus).
+         const bool is_plus = granite_speech_is_plus(ctx_);
+         const bool want_saa = is_plus && params.diarize;
+-        const bool want_ts = is_plus && (params.output_wts || params.output_jsn_full || params.max_len > 0 ||
+-                                         params.output_srt || params.output_vtt || params.split_on_punct);
++        // Segment-level timestamps for the PLUS variant: CRISPASR_GRANITE_PLUS_SEG_TS=1
++        // drops the per-word [T:N] timestamp instruction (which triples decode
++        // tokens) so -osrt/-ojf/-ovtt still work, with each chunk emitted as one
++        // segment spanning its audio range. Decode speed falls back to plain ASR.
++        const bool plus_seg_ts = is_plus && std::getenv("CRISPASR_GRANITE_PLUS_SEG_TS") != nullptr &&
++                                 std::strcmp(std::getenv("CRISPASR_GRANITE_PLUS_SEG_TS"), "0") != 0;
++        const bool want_ts = is_plus && !plus_seg_ts &&
++                             (params.output_wts || params.output_jsn_full || params.max_len > 0 ||
++                              params.output_srt || params.output_vtt || params.split_on_punct);
+         std::string user_content;
+         if (want_saa && want_ts) {
+             user_content = "Speaker attribution: Transcribe and denote who is speaking "
+@@ -303,7 +310,8 @@ public:
+             return out;
+         }
+ 
+-        const int max_new = params.max_new_tokens > 0 ? params.max_new_tokens : (want_ts ? 4096 : 200);
++        const int max_new = params.max_new_tokens > 0 ? params.max_new_tokens
++                                                     : (want_ts ? 4096 : (plus_seg_ts ? 512 : 200));
+ 
+         // ---- Beam search path ----
+         if (params.beam_size > 1) {
+@@ -714,8 +722,15 @@ public:
+         // output can be structured — fall back to the batch transcribe() base path.
+         const bool is_plus = granite_speech_is_plus(ctx_);
+         const bool want_saa = is_plus && params.diarize;
+-        const bool want_ts = is_plus && (params.output_wts || params.output_jsn_full || params.max_len > 0 ||
+-                                         params.output_srt || params.output_vtt || params.split_on_punct);
++        // Segment-level timestamps for the PLUS variant: CRISPASR_GRANITE_PLUS_SEG_TS=1
++        // drops the per-word [T:N] timestamp instruction (which triples decode
++        // tokens) so -osrt/-ojf/-ovtt still work, with each chunk emitted as one
++        // segment spanning its audio range. Decode speed falls back to plain ASR.
++        const bool plus_seg_ts = is_plus && std::getenv("CRISPASR_GRANITE_PLUS_SEG_TS") != nullptr &&
++                                 std::strcmp(std::getenv("CRISPASR_GRANITE_PLUS_SEG_TS"), "0") != 0;
++        const bool want_ts = is_plus && !plus_seg_ts &&
++                             (params.output_wts || params.output_jsn_full || params.max_len > 0 ||
++                              params.output_srt || params.output_vtt || params.split_on_punct);
+         if (params.beam_size > 1 || want_saa || want_ts) {
+             CrispasrBackend::transcribe_streaming(samples, n_samples, t_offset_cs, params, on_text);
+             return;
