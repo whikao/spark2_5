@@ -1,0 +1,265 @@
+diff --git a/src/granite_speech.cpp b/src/granite_speech.cpp
+index 83838e63e..c5081e511 100644
+--- a/src/granite_speech.cpp
++++ b/src/granite_speech.cpp
+@@ -2073,6 +2073,172 @@ static ggml_cgraph* granite_build_projector(granite_speech_context* ctx, int enc
+     return gf;
+ }
+ 
++
++// Batched Q-Former: run all `nblocks` windows in ONE graph dispatch instead of
++// one tiny graph per window. Row-wise projections become 2D matmuls over
++// rows = nblocks*n_query (query side) or nblocks*window_size (encoder side),
++// and self/cross attention become batched matmuls + softmax. We avoid
++// ggml_flash_attn_ext here because the HTP kernel only reads Q.ne[2] (heads)
++// and ignores the ne[3] batch dimension. Math is the same FP32 ops as the
++// per-window graph; only the batching layout differs.
++static ggml_cgraph* granite_build_projector_batched(granite_speech_context* ctx, int window_size, int nblocks) {
++    const auto& m = ctx->model;
++    const auto& hp = m.hparams;
++    const int d = (int)hp.proj_d_model;                 // query / attn dim
++    const int enc_d = (int)hp.proj_encoder_hidden_size; // encoder feature dim
++    const int n_heads = (int)hp.proj_n_heads;
++    const int hd = d / n_heads;
++    const int n_layers = (int)hp.proj_n_layers;
++    const float attn_scale = 1.0f / std::sqrt((float)hd);
++    const int n_query = (int)m.projector.query->ne[1]; // 3
++    const int nb = nblocks;
++    const int nq_rows = n_query * nb;
++    const int enc_rows = window_size * nb;
++
++    ggml_init_params ip = {ctx->compute_meta.size(), ctx->compute_meta.data(), true};
++    ggml_context* ctx0 = ggml_init(ip);
++    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 8192, false);
++
++    ggml_tensor* enc = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, enc_d, enc_rows);
++    ggml_set_name(enc, "proj_enc_input");
++    ggml_set_input(enc);
++
++    ggml_tensor* query = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, nq_rows);
++    ggml_set_name(query, "proj_query");
++    ggml_set_input(query);
++
++    ggml_tensor* cur = query; // (d, n_query*nblocks), row = q + n_query*b
++    if (m.projector.ln_w) {
++        cur = ggml_norm(ctx0, cur, 1e-12f);
++        cur = ggml_mul(ctx0, cur, m.projector.ln_w);
++        if (m.projector.ln_b)
++            cur = ggml_add(ctx0, cur, m.projector.ln_b);
++    }
++
++    for (int il = 0; il < n_layers; il++) {
++        const auto& b = m.projector.blocks[il];
++
++        // --- Self-attention among the n_query tokens of each window ---
++        {
++            ggml_tensor* Q = ggml_mul_mat(ctx0, b.sa_q_w, cur);
++            if (b.sa_q_b)
++                Q = ggml_add(ctx0, Q, b.sa_q_b);
++            ggml_tensor* K = ggml_mul_mat(ctx0, b.sa_k_w, cur);
++            if (b.sa_k_b)
++                K = ggml_add(ctx0, K, b.sa_k_b);
++            ggml_tensor* V = ggml_mul_mat(ctx0, b.sa_v_w, cur);
++            if (b.sa_v_b)
++                V = ggml_add(ctx0, V, b.sa_v_b);
++
++            // (d, nq*nb) -> (hd, nh, nq, nb) -> (hd, nq, nh, nb)
++            Q = ggml_reshape_4d(ctx0, Q, hd, n_heads, n_query, nb);
++            K = ggml_reshape_4d(ctx0, K, hd, n_heads, n_query, nb);
++            V = ggml_reshape_4d(ctx0, V, hd, n_heads, n_query, nb);
++            Q = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));
++            K = ggml_cont(ctx0, ggml_permute(ctx0, K, 0, 2, 1, 3));
++            V = ggml_permute(ctx0, V, 0, 2, 1, 3);
++
++            // scores = K^T Q : (nq, nq, nh, nb)
++            ggml_tensor* scores = ggml_mul_mat(ctx0, K, Q);
++            ggml_tensor* s2 = ggml_reshape_2d(ctx0, scores, n_query, n_query * n_heads * nb);
++            s2 = ggml_soft_max_ext(ctx0, s2, nullptr, attn_scale, 0.0f);
++            scores = ggml_reshape_4d(ctx0, s2, n_query, n_query, n_heads, nb);
++
++            // V^T scores : V (hd, nq, nh, nb) -> (nq, hd, nh, nb)
++            ggml_tensor* Vt = ggml_cont(ctx0, ggml_permute(ctx0, V, 1, 0, 2, 3));
++            ggml_tensor* sa = ggml_mul_mat(ctx0, Vt, scores); // (hd, nq, nh, nb)
++            sa = ggml_cont(ctx0, ggml_permute(ctx0, sa, 0, 2, 1, 3)); // (hd, nh, nq, nb)
++            sa = ggml_reshape_2d(ctx0, sa, d, nq_rows);
++
++            sa = ggml_mul_mat(ctx0, b.sa_out_w, sa);
++            if (b.sa_out_b)
++                sa = ggml_add(ctx0, sa, b.sa_out_b);
++
++            cur = ggml_add(ctx0, cur, sa);
++            if (b.sa_norm_w) {
++                cur = ggml_norm(ctx0, cur, 1e-12f);
++                cur = ggml_mul(ctx0, cur, b.sa_norm_w);
++                if (b.sa_norm_b)
++                    cur = ggml_add(ctx0, cur, b.sa_norm_b);
++            }
++        }
++
++        // --- Cross-attention: queries of each window attend to its encoder window ---
++        {
++            ggml_tensor* Q = ggml_mul_mat(ctx0, b.ca_q_w, cur);
++            if (b.ca_q_b)
++                Q = ggml_add(ctx0, Q, b.ca_q_b);
++            ggml_tensor* K = ggml_mul_mat(ctx0, b.ca_k_w, enc);
++            if (b.ca_k_b)
++                K = ggml_add(ctx0, K, b.ca_k_b);
++            ggml_tensor* V = ggml_mul_mat(ctx0, b.ca_v_w, enc);
++            if (b.ca_v_b)
++                V = ggml_add(ctx0, V, b.ca_v_b);
++
++            // Q: (hd, nh, nq, nb) -> (hd, nq, nh, nb)
++            // K/V: (hd, nh, window, nb) -> (hd, window, nh, nb)
++            Q = ggml_reshape_4d(ctx0, Q, hd, n_heads, n_query, nb);
++            K = ggml_reshape_4d(ctx0, K, hd, n_heads, window_size, nb);
++            V = ggml_reshape_4d(ctx0, V, hd, n_heads, window_size, nb);
++            Q = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));
++            K = ggml_cont(ctx0, ggml_permute(ctx0, K, 0, 2, 1, 3));
++            V = ggml_permute(ctx0, V, 0, 2, 1, 3);
++
++            // scores = K^T Q : (window, nq, nh, nb)
++            ggml_tensor* scores = ggml_mul_mat(ctx0, K, Q);
++            ggml_tensor* s2 = ggml_reshape_2d(ctx0, scores, window_size, n_query * n_heads * nb);
++            s2 = ggml_soft_max_ext(ctx0, s2, nullptr, attn_scale, 0.0f);
++            scores = ggml_reshape_4d(ctx0, s2, window_size, n_query, n_heads, nb);
++
++            ggml_tensor* Vt = ggml_cont(ctx0, ggml_permute(ctx0, V, 1, 0, 2, 3)); // (window, hd, nh, nb)
++            ggml_tensor* ca = ggml_mul_mat(ctx0, Vt, scores);                      // (hd, nq, nh, nb)
++            ca = ggml_cont(ctx0, ggml_permute(ctx0, ca, 0, 2, 1, 3)); // (hd, nh, nq, nb)
++            ca = ggml_reshape_2d(ctx0, ca, d, nq_rows);
++
++            ca = ggml_mul_mat(ctx0, b.ca_out_w, ca);
++            if (b.ca_out_b)
++                ca = ggml_add(ctx0, ca, b.ca_out_b);
++
++            cur = ggml_add(ctx0, cur, ca);
++            if (b.ca_norm_w) {
++                cur = ggml_norm(ctx0, cur, 1e-12f);
++                cur = ggml_mul(ctx0, cur, b.ca_norm_w);
++                if (b.ca_norm_b)
++                    cur = ggml_add(ctx0, cur, b.ca_norm_b);
++            }
++        }
++
++        // --- FFN ---
++        {
++            ggml_tensor* x = ggml_mul_mat(ctx0, b.ffn_up_w, cur);
++            if (b.ffn_up_b)
++                x = ggml_add(ctx0, x, b.ffn_up_b);
++            x = ggml_gelu_erf(ctx0, x);
++            x = ggml_mul_mat(ctx0, b.ffn_down_w, x);
++            if (b.ffn_down_b)
++                x = ggml_add(ctx0, x, b.ffn_down_b);
++
++            cur = ggml_add(ctx0, cur, x);
++            if (b.ffn_norm_w) {
++                cur = ggml_norm(ctx0, cur, 1e-12f);
++                cur = ggml_mul(ctx0, cur, b.ffn_norm_w);
++                if (b.ffn_norm_b)
++                    cur = ggml_add(ctx0, cur, b.ffn_norm_b);
++            }
++        }
++    }
++
++    // Final linear projection
++    cur = ggml_mul_mat(ctx0, m.projector.linear_w, cur);
++    if (m.projector.linear_b)
++        cur = ggml_add(ctx0, cur, m.projector.linear_b);
++
++    ggml_set_name(cur, "proj_output");
++    ggml_build_forward_expand(gf, cur);
++    ggml_free(ctx0);
++    return gf;
++}
++
+ extern "C" float* granite_speech_run_projector(struct granite_speech_context* ctx, const float* enc_out, int enc_len,
+                                                int enc_dim, int* out_N, int* out_dim) {
+     // Plus variant supplies a wider (concat) encoder output. Accept either
+@@ -2102,27 +2268,67 @@ extern "C" float* granite_speech_run_projector(struct granite_speech_context* ct
+     std::vector<float> padded((size_t)padded_len * d, 0.0f);
+     std::memcpy(padded.data(), enc_out, (size_t)enc_len * d * sizeof(float));
+ 
+-    // Run Q-Former per window
+     std::vector<float> all_proj((size_t)total_tokens * llm_d);
+ 
+-    for (int blk = 0; blk < nblocks; blk++) {
+-        const float* window_data = padded.data() + (size_t)blk * window_size * d;
+-
+-        // Build Q-Former graph for this window
+-        ggml_cgraph* gf = granite_build_projector(ctx, window_size);
++    // Batched path: all windows in one graph (default). Set
++    // CRISPASR_GRANITE_PROJ_BATCHED=0 to fall back to the per-window loop.
++    const int proj_d = (int)ctx->model.hparams.proj_d_model;
++    bool use_batched = nblocks > 1 && ctx->model.projector.query &&
++                       ctx->model.projector.query->type == GGML_TYPE_F32 &&
++                       ggml_nelements(ctx->model.projector.query) == (int64_t)proj_d * n_query &&
++                       (int)ctx->model.hparams.proj_n_heads > 0 &&
++                       proj_d % (int)ctx->model.hparams.proj_n_heads == 0;
++    if (const char* e = crispasr_env::get("CRISPASR_GRANITE_PROJ_BATCHED"))
++        if (e[0] == '0')
++            use_batched = false;
++    if (use_batched) {
++        ggml_cgraph* gf = granite_build_projector_batched(ctx, window_size, nblocks);
+         ggml_backend_sched_reset(ctx->sched);
+         if (!ggml_backend_sched_alloc_graph(ctx->sched, gf))
+             return nullptr;
+ 
+-        ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "proj_enc_input"), window_data, 0,
+-                                (size_t)window_size * d * sizeof(float));
++        // Replicate the learned query tokens for every window:
++        // rows are ordered r = q + n_query*b, matching the batched graph.
++        std::vector<float> qrep((size_t)proj_d * n_query * nblocks);
++        {
++            std::vector<float> qbase((size_t)proj_d * n_query);
++            ggml_backend_tensor_get(ctx->model.projector.query, qbase.data(), 0, qbase.size() * sizeof(float));
++            for (int blk = 0; blk < nblocks; blk++)
++                std::memcpy(qrep.data() + (size_t)blk * n_query * proj_d, qbase.data(),
++                            qbase.size() * sizeof(float));
++        }
++
++        ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "proj_enc_input"), padded.data(), 0,
++                                padded.size() * sizeof(float));
++        ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "proj_query"), qrep.data(), 0,
++                                qrep.size() * sizeof(float));
+ 
+         if (core_sched_prof::compute(ctx->sched, gf, "granite-speech") != GGML_STATUS_SUCCESS)
+             return nullptr;
+ 
+         ggml_tensor* out = ggml_graph_get_tensor(gf, "proj_output");
+-        ggml_backend_tensor_get(out, all_proj.data() + (size_t)blk * n_query * llm_d, 0,
+-                                (size_t)n_query * llm_d * sizeof(float));
++        ggml_backend_tensor_get(out, all_proj.data(), 0, all_proj.size() * sizeof(float));
++    } else {
++        // Run Q-Former per window (legacy path)
++        for (int blk = 0; blk < nblocks; blk++) {
++            const float* window_data = padded.data() + (size_t)blk * window_size * d;
++
++            // Build Q-Former graph for this window
++            ggml_cgraph* gf = granite_build_projector(ctx, window_size);
++            ggml_backend_sched_reset(ctx->sched);
++            if (!ggml_backend_sched_alloc_graph(ctx->sched, gf))
++                return nullptr;
++
++            ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "proj_enc_input"), window_data, 0,
++                                    (size_t)window_size * d * sizeof(float));
++
++            if (core_sched_prof::compute(ctx->sched, gf, "granite-speech") != GGML_STATUS_SUCCESS)
++                return nullptr;
++
++            ggml_tensor* out = ggml_graph_get_tensor(gf, "proj_output");
++            ggml_backend_tensor_get(out, all_proj.data() + (size_t)blk * n_query * llm_d, 0,
++                                    (size_t)n_query * llm_d * sizeof(float));
++        }
+     }
+ 
+     if (ctx->params.verbosity >= 1)
+@@ -2272,6 +2478,9 @@ extern "C" float* granite_speech_run_llm_kv(struct granite_speech_context* ctx,
+     const int d = (int)hp.llm_d_model;
+     const int vocab = (int)hp.llm_vocab_size;
+ 
++    // Bench stage: prefill (n_tokens>1) / legacy single-token step.
++    granite_bench_stage _bench_llm(n_tokens > 1 ? "llm_prefill" : "llm_step");
++
+     // Single-token decode with a configured bucket reuses the cached graph
+     // (CUDA-graph capture). Prefill and no-bucket fall through to the rebuild path.
+     if (n_tokens == 1 && ctx->dec_bucket_len > 0 && n_past < ctx->dec_bucket_len) {
