@@ -1,8 +1,8 @@
 diff --git a/src/core/fastconformer.h b/src/core/fastconformer.h
-index 64a263f05..c382522e1 100644
+index 64a263f05..b93dd32c2 100644
 --- a/src/core/fastconformer.h
 +++ b/src/core/fastconformer.h
-@@ -88,6 +88,79 @@ static inline bool fc_gpu_manual_attn(ggml_backend_t backend) {
+@@ -88,6 +88,81 @@ static inline bool fc_gpu_manual_attn(ggml_backend_t backend) {
      return name && (name[0] == 'C' || name[0] == 'c') && (name[1] == 'U' || name[1] == 'u');
  }
  
@@ -57,15 +57,17 @@ index 64a263f05..c382522e1 100644
 +    return ggml_add(ctx0, y, b);
 +}
 +
-+// sigmoid-GLU for the conv module: swapped layout, gate in [0,d), value in
-+// [d,2d) of the (2d, T) projection output.
++// sigmoid-GLU for the conv module. ggml's "swapped" layout feeds the first
++// half [0,d) as the linear value (g) and the second half [d,2d) through the
++// sigmoid (x): out = g * sigmoid(x). (Verified against ggml_compute_forward_siglu_f32:
++// with swapped=1, src0_p += nc (second half) is x, src1_p = first half is g.)
 +static inline ggml_tensor* fc_siglu_swapped(ggml_context* ctx0, ggml_tensor* a) {
 +    if (!fc_split_siglu())
 +        return ggml_siglu_swapped(ctx0, a);
 +    const int64_t d = a->ne[0] / 2;
 +    const int64_t nr = ggml_nrows(a);
-+    ggml_tensor* gate = ggml_cont(ctx0, ggml_view_2d(ctx0, a, d, nr, a->nb[1], 0));
-+    ggml_tensor* val = ggml_cont(ctx0, ggml_view_2d(ctx0, a, d, nr, a->nb[1], (size_t) d * ggml_element_size(a)));
++    ggml_tensor* val = ggml_cont(ctx0, ggml_view_2d(ctx0, a, d, nr, a->nb[1], 0));
++    ggml_tensor* gate = ggml_cont(ctx0, ggml_view_2d(ctx0, a, d, nr, a->nb[1], (size_t) d * ggml_element_size(a)));
 +    return ggml_mul(ctx0, val, ggml_sigmoid(ctx0, gate));
 +}
 +
@@ -82,7 +84,7 @@ index 64a263f05..c382522e1 100644
  // ---------------------------------------------------------------------------
  // Rel-pos "shift" trick from Transformer-XL / Conformer: rewrites the raw
  // (Q @ R^T) matrix — which is indexed by (rel_pos, query_pos) with rel_pos
-@@ -454,6 +527,77 @@ static inline int repack_conv_pw_q8(std::vector<BlockWeights*>& layers, ggml_bac
+@@ -454,6 +529,75 @@ static inline int repack_conv_pw_q8(std::vector<BlockWeights*>& layers, ggml_bac
      return repack_f16_matmuls_q8(slots, backend, out, tag);
  }
  
@@ -91,17 +93,15 @@ index 64a263f05..c382522e1 100644
 +// load; cost is ~80 MB extra resident for a 0.6B q8_0 model (original 3-D
 +// tensors stay in the shared model buffer).
 +static inline int materialize_conv_pw_2d(std::vector<BlockWeights*>& layers, ggml_backend_t backend, PwRepackBuf& out,
-+                                         const char* tag) {
++                                         const char* tag, int64_t d_model) {
 +    if (!fc_pw_2d_enabled())
 +        return 0;
-+    auto eligible = [](ggml_tensor* t) {
++    auto eligible = [d_model](ggml_tensor* t) {
 +        if (!t || ggml_n_dims(t) <= 2 || !ggml_is_contiguous(t))
 +            return false;
-+        // Collapse leading unit dims: effective 2-D (n_per_row, n_rows).
-+        int64_t n_rows = 1;
-+        for (int i = 1; i < ggml_n_dims(t); i++)
-+            n_rows *= t->ne[i];
-+        return n_rows > 0 && t->ne[0] > 0;
++        // Only 3-D conv layouts whose fast axis is already d_in (the same flat
++        // layout reshape_2d(d, 2d)/(d, d) expects) are safe to collapse.
++        return d_model > 0 && t->ne[0] == d_model;
 +    };
 +    size_t n_tensors = 0;
 +    for (auto* layer : layers) {
@@ -225,7 +225,7 @@ index 64a263f05..c382522e1 100644
      // Re-zero pad columns at the block boundary (bucketed path): pad garbage
      // otherwise grows across blocks until 0-weight × huge-value artifacts
 diff --git a/src/parakeet.cpp b/src/parakeet.cpp
-index 69239ea48..7f167ed92 100644
+index 69239ea48..b89fa8b93 100644
 --- a/src/parakeet.cpp
 +++ b/src/parakeet.cpp
 @@ -294,6 +294,8 @@ struct parakeet_model {
@@ -241,7 +241,7 @@ index 69239ea48..7f167ed92 100644
              layers.push_back(&e);
          const bool quantized = !m.enc.empty() && m.enc[0].attn_q_w && ggml_is_quantized(m.enc[0].attn_q_w->type);
          core_conformer::repack_conv_pw_q8(layers, ctx->backend, quantized, m.pw_q8, "parakeet");
-+        core_conformer::materialize_conv_pw_2d(layers, ctx->backend, m.pw_2d, "parakeet");
++        core_conformer::materialize_conv_pw_2d(layers, ctx->backend, m.pw_2d, "parakeet", (int64_t) m.hparams.d_model);
          core_conformer::fuse_qkv(layers, ctx->backend, m.qkv_fused, "parakeet");
      }
  
