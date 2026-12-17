@@ -58,6 +58,7 @@ jobs:
           grep -q 'CRISPASR_FC_SPLIT_NORM' src/core/fastconformer.h
           grep -q 'CRISPASR_FC_SPLIT_SIGLU' src/core/fastconformer.h
           grep -q 'CRISPASR_FC_PW_2D' src/core/fastconformer.h
+          grep -q 'CRISPASR_FC_PRE_CONV_DIRECT' src/core/fastconformer.h
           echo "parakeet htp split patch applied on crispasr $(git rev-parse --short HEAD)"
 
       - name: Build (Snapdragon toolchain image)

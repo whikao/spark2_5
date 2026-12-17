@@ -1,8 +1,8 @@
 diff --git a/src/core/fastconformer.h b/src/core/fastconformer.h
-index 64a263f05..b93dd32c2 100644
+index 64a263f05..45874c58b 100644
 --- a/src/core/fastconformer.h
 +++ b/src/core/fastconformer.h
-@@ -88,6 +88,81 @@ static inline bool fc_gpu_manual_attn(ggml_backend_t backend) {
+@@ -88,6 +88,98 @@ static inline bool fc_gpu_manual_attn(ggml_backend_t backend) {
      return name && (name[0] == 'C' || name[0] == 'c') && (name[1] == 'U' || name[1] == 'u');
  }
  
@@ -48,6 +48,23 @@ index 64a263f05..b93dd32c2 100644
 +    return v != 0;
 +}
 +
++// Pre-encoder subsampling conv lowering (CRISPASR_FC_PRE_CONV_DIRECT):
++// ggml_conv_2d / ggml_conv_2d_dw lower to IM2COL + MUL_MAT whose left operand
++// is the im2col activation view (not the weight), so the Hexagon backend runs
++// them on the slow F32 HVX path — conv.0/conv.2/conv.5 alone were ~3.2s of a
++// 4.3s parakeet encoder. The *_direct variants emit GGML_OP_CONV_2D /
++// GGML_OP_CONV_2D_DW, which HTP runs as implicit GEMM (HMX fp16 tiles) with
++// no im2col intermediate. Same output layout/type; numerics use fp16 tile
++// accumulation so keep the "0" escape hatch for parity bisection.
++static inline bool fc_pre_conv_direct() {
++    static int v = -1;
++    if (v < 0) {
++        const char* e = std::getenv("CRISPASR_FC_PRE_CONV_DIRECT");
++        v = (e && *e == '0') ? 0 : 1;
++    }
++    return v != 0;
++}
++
 +static inline ggml_tensor* fc_norm_affine(ggml_context* ctx0, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b,
 +                                          float eps) {
 +    if (!fc_split_norm_affine())
@@ -84,7 +101,48 @@ index 64a263f05..b93dd32c2 100644
  // ---------------------------------------------------------------------------
  // Rel-pos "shift" trick from Transformer-XL / Conformer: rewrites the raw
  // (Q @ R^T) matrix — which is indexed by (rel_pos, query_pos) with rel_pos
-@@ -454,6 +529,75 @@ static inline int repack_conv_pw_q8(std::vector<BlockWeights*>& layers, ggml_bac
+@@ -244,7 +336,9 @@ static inline ggml_tensor* build_pre_encode(ggml_context* ctx0, ggml_tensor* mel
+         return ggml_cast(ctx0, ggml_reshape_4d(ctx0, b, 1, 1, b->ne[0], 1), GGML_TYPE_F32);
+     };
+ 
+-    ggml_tensor* cur = ggml_conv_2d(ctx0, w.conv0_w, mel, 2, 2, 1, 1, 1, 1);
++    const bool pre_direct = fc_pre_conv_direct();
++    ggml_tensor* cur = pre_direct ? ggml_conv_2d_direct(ctx0, w.conv0_w, mel, 2, 2, 1, 1, 1, 1)
++                                  : ggml_conv_2d(ctx0, w.conv0_w, mel, 2, 2, 1, 1, 1, 1);
+     cur = ggml_add(ctx0, cur, bias_4d(w.conv0_b));
+     if (gf)
+         snap_conv4d(ctx0, gf, cur, "pre_enc_c0");
+@@ -252,7 +346,13 @@ static inline ggml_tensor* build_pre_encode(ggml_context* ctx0, ggml_tensor* mel
+     if (stage_mask_t0) // zero pad frames before the next k=3 conv (see header note)
+         cur = ggml_mul(ctx0, cur, stage_mask_t0);
+ 
+-    cur = ggml_conv_2d_dw(ctx0, w.conv2_w, cur, 2, 2, 1, 1, 1, 1);
++    if (pre_direct) {
++        ggml_tensor* w4 = ggml_reshape_4d(ctx0, w.conv2_w, w.conv2_w->ne[0], w.conv2_w->ne[1], 1,
++                                          w.conv2_w->ne[2] * w.conv2_w->ne[3]);
++        cur = ggml_conv_2d_dw_direct(ctx0, w4, cur, 2, 2, 1, 1, 1, 1);
++    } else {
++        cur = ggml_conv_2d_dw(ctx0, w.conv2_w, cur, 2, 2, 1, 1, 1, 1);
++    }
+     cur = ggml_add(ctx0, cur, bias_4d(w.conv2_b));
+     if (gf)
+         snap_conv4d(ctx0, gf, cur, "pre_enc_c2");
+@@ -264,7 +364,13 @@ static inline ggml_tensor* build_pre_encode(ggml_context* ctx0, ggml_tensor* mel
+     if (stage_mask_t1) // zero pad frames before the next k=3 conv
+         cur = ggml_mul(ctx0, cur, stage_mask_t1);
+ 
+-    cur = ggml_conv_2d_dw(ctx0, w.conv5_w, cur, 2, 2, 1, 1, 1, 1);
++    if (pre_direct) {
++        ggml_tensor* w4 = ggml_reshape_4d(ctx0, w.conv5_w, w.conv5_w->ne[0], w.conv5_w->ne[1], 1,
++                                          w.conv5_w->ne[2] * w.conv5_w->ne[3]);
++        cur = ggml_conv_2d_dw_direct(ctx0, w4, cur, 2, 2, 1, 1, 1, 1);
++    } else {
++        cur = ggml_conv_2d_dw(ctx0, w.conv5_w, cur, 2, 2, 1, 1, 1, 1);
++    }
+     cur = ggml_add(ctx0, cur, bias_4d(w.conv5_b));
+     if (gf)
+         snap_conv4d(ctx0, gf, cur, "pre_enc_c5");
+@@ -454,6 +560,75 @@ static inline int repack_conv_pw_q8(std::vector<BlockWeights*>& layers, ggml_bac
      return repack_f16_matmuls_q8(slots, backend, out, tag);
  }
  
@@ -160,7 +218,7 @@ index 64a263f05..b93dd32c2 100644
  // ---------------------------------------------------------------------------
  // Load-time Q/K/V weight fusion (issue #81). Concatenates each layer's
  // attn_q_w / attn_k_w / attn_v_w (same shape, same type) into one
-@@ -825,7 +969,7 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, ggm
+@@ -825,7 +1000,7 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, ggm
      ggml_tensor* inpL = cur;
  
      // ---- FFN1 (macaron half) ----
@@ -169,7 +227,7 @@ index 64a263f05..b93dd32c2 100644
      x = mm_bias(e.ff1_l1_w, x, e.ff1_l1_b);
      x = ggml_silu(ctx0, x);
      x = mm_bias(e.ff1_l2_w, x, e.ff1_l2_b);
-@@ -834,7 +978,7 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, ggm
+@@ -834,7 +1009,7 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, ggm
      ggml_tensor* inpAttn = cur;
  
      // ---- Self-Attention (rel_pos with untied biases) ----
@@ -178,7 +236,7 @@ index 64a263f05..b93dd32c2 100644
  
      // Q/K/V projections — fused single matmul + view-split when the load-time
      // concat is available (bit-identical: each output row is the same dot
-@@ -955,13 +1099,13 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, ggm
+@@ -955,13 +1130,13 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, ggm
  
      // ---- Conformer convolution module ----
      ggml_tensor* inpConv = cur;
@@ -195,7 +253,7 @@ index 64a263f05..b93dd32c2 100644
      if (time_mask) // zero pad columns so the dw conv sees them as its own zero border
          cnv = ggml_mul(ctx0, cnv, time_mask);
  
-@@ -977,24 +1121,24 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, ggm
+@@ -977,24 +1152,24 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, ggm
  
      cnv = ggml_add(ctx0, cnv, ggml_reshape_2d(ctx0, e.conv_dw_b, d, 1));
      if (e.conv_ln_w) // conv_norm_type=layer_norm: LN over channels per frame
