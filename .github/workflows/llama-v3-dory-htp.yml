@@ -1,0 +1,595 @@
+name: Build llama.cpp Android CPU + Hexagon + Dory + HTP fixes (F32 scales + BF16 CPY)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: llama.cpp-android-hexagon-dory-htp.tar.gz
+  RELEASE_TAG: llama-android-hexagon-dory-htp-latest
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout llama.cpp (Dory PR #30306)
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: refs/pull/30306/head
+          fetch-depth: 1
+
+      - name: Verify Dory and Snapdragon CPU feature support
+        run: |
+          set -euo pipefail
+          echo "source commit: $(git rev-parse HEAD)"
+          grep -qF 'LLM_ARCH_DORY' src/llama-arch.cpp
+          echo "OK: Dory architecture present"
+          grep -qF 'SVE2' ggml/src/CMakeLists.txt
+          grep -qF 'SME' ggml/src/CMakeLists.txt
+          echo "OK: SVE2/SME feature definitions present"
+          test -f docs/backend/snapdragon/CMakeUserPresets.json
+          grep -qF 'arm64-android-snapdragon-release' docs/backend/snapdragon/CMakeUserPresets.json
+          echo "OK: Snapdragon/Hexagon preset present"
+
+      - name: Apply LLAMA_MMAP_RANDOM patch (Engram random-read hint)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mr
+          cat > /tmp/mr/b64.txt <<'B64_EOF'
+            ZGlmZiAtLWdpdCBhL3NyYy9sbGFtYS1tbWFwLmNwcCBiL3NyYy9sbGFtYS1tbWFwLmNwcAotLS0gYS9zcmMvbGxhbWEtbW1h
+            cC5jcHAKKysrIGIvc3JjL2xsYW1hLW1tYXAuY3BwCkBAIC03MTEsMTEgKzcxMSwyMCBAQCBzdHJ1Y3QgbGxhbWFfbW1hcDo6
+            aW1wbCB7CiAgICAgICAgIHNpemUgPSBmaWxlLT5zaXplKCk7CiAgICAgICAgIGludCBmZCA9IGZpbGUtPmZpbGVfaWQoKTsK
+            ICAgICAgICAgaW50IGZsYWdzID0gTUFQX1NIQVJFRDsKLSAgICAgICAgaWYgKG51bWEpIHsgcHJlZmV0Y2ggPSAwOyB9Cisg
+            ICAgICAgIGNvbnN0IGNoYXIgKiBlbnZfbW1hcF9yYW5kb20gPSBnZXRlbnYoIkxMQU1BX01NQVBfUkFORE9NIik7CisgICAg
+            ICAgIGNvbnN0IGJvb2wgbW1hcF9yYW5kb20gPSBlbnZfbW1hcF9yYW5kb20gIT0gbnVsbHB0ciAmJiBlbnZfbW1hcF9yYW5k
+            b21bMF0gIT0gJ1wwJyAmJiBzdGQ6OnN0cmNtcChlbnZfbW1hcF9yYW5kb20sICIwIikgIT0gMDsKKyAgICAgICAgaWYgKG51
+            bWEgfHwgbW1hcF9yYW5kb20pIHsgcHJlZmV0Y2ggPSAwOyB9CiAjaWZkZWYgX19saW51eF9fCi0gICAgICAgIGlmIChwb3Np
+            eF9mYWR2aXNlKGZkLCAwLCAwLCBQT1NJWF9GQURWX1NFUVVFTlRJQUwpKSB7Ci0gICAgICAgICAgICBMTEFNQV9MT0dfV0FS
+            Tigid2FybmluZzogcG9zaXhfZmFkdmlzZSguLiwgUE9TSVhfRkFEVl9TRVFVRU5USUFMKSBmYWlsZWQ6ICVzXG4iLAotICAg
+            ICAgICAgICAgICAgICAgICBzdHJlcnJvcihlcnJubykpOworICAgICAgICBpZiAobW1hcF9yYW5kb20pIHsKKyAgICAgICAg
+            ICAgIGlmIChwb3NpeF9mYWR2aXNlKGZkLCAwLCAwLCBQT1NJWF9GQURWX1JBTkRPTSkpIHsKKyAgICAgICAgICAgICAgICBM
+            TEFNQV9MT0dfV0FSTigid2FybmluZzogcG9zaXhfZmFkdmlzZSguLiwgUE9TSVhfRkFEVl9SQU5ET00pIGZhaWxlZDogJXNc
+            biIsCisgICAgICAgICAgICAgICAgICAgICAgICBzdHJlcnJvcihlcnJubykpOworICAgICAgICAgICAgfQorICAgICAgICB9
+            IGVsc2UgeworICAgICAgICAgICAgaWYgKHBvc2l4X2ZhZHZpc2UoZmQsIDAsIDAsIFBPU0lYX0ZBRFZfU0VRVUVOVElBTCkp
+            IHsKKyAgICAgICAgICAgICAgICBMTEFNQV9MT0dfV0FSTigid2FybmluZzogcG9zaXhfZmFkdmlzZSguLiwgUE9TSVhfRkFE
+            Vl9TRVFVRU5USUFMKSBmYWlsZWQ6ICVzXG4iLAorICAgICAgICAgICAgICAgICAgICAgICAgc3RyZXJyb3IoZXJybm8pKTsK
+            KyAgICAgICAgICAgIH0KICAgICAgICAgfQogICAgICAgICAvLyBNQVBfUE9QVUxBVEUgd291bGQgZmF1bHQgaW4gdGhlIGxh
+            enkgcmFuZ2VzIHRvbwogICAgICAgICBpZiAocHJlZmV0Y2ggJiYgbGF6eV9yYW5nZXMuZW1wdHkoKSkgeyBmbGFncyB8PSBN
+            QVBfUE9QVUxBVEU7IH0KQEAgLTc0Niw3ICs3NTUsNyBAQCBzdHJ1Y3QgbGxhbWFfbW1hcDo6aW1wbCB7CiAgICAgICAgIGZv
+            ciAoY29uc3QgYXV0byAmIHJhbmdlIDogbGF6eV9yYW5nZXMpIHsKICAgICAgICAgICAgIGFkdmlzZShyYW5nZS5maXJzdCwg
+            cmFuZ2Uuc2Vjb25kLCBQT1NJWF9NQURWX1JBTkRPTSwgIlBPU0lYX01BRFZfUkFORE9NIik7CiAgICAgICAgIH0KLSAgICAg
+            ICAgaWYgKG51bWEpIHsKKyAgICAgICAgaWYgKG51bWEgfHwgbW1hcF9yYW5kb20pIHsKICAgICAgICAgICAgIGlmIChwb3Np
+            eF9tYWR2aXNlKGFkZHIsIGZpbGUtPnNpemUoKSwgUE9TSVhfTUFEVl9SQU5ET00pKSB7CiAgICAgICAgICAgICAgICAgTExB
+            TUFfTE9HX1dBUk4oIndhcm5pbmc6IHBvc2l4X21hZHZpc2UoLi4sIFBPU0lYX01BRFZfUkFORE9NKSBmYWlsZWQ6ICVzXG4i
+            LAogICAgICAgICAgICAgICAgICAgICAgICAgc3RyZXJyb3IoZXJybm8pKTsK
+          B64_EOF
+          tr -d '[:space:]' < /tmp/mr/b64.txt | base64 -d > /tmp/mr/mmap-random.patch
+          echo "patch bytes: $(wc -c < /tmp/mr/mmap-random.patch)"
+          if git apply --check -p1 /tmp/mr/mmap-random.patch 2>/dev/null; then
+            git apply -p1 /tmp/mr/mmap-random.patch
+          else
+            echo "::warning::patch does not apply cleanly, trying 3-way"
+            git apply -3 -p1 /tmp/mr/mmap-random.patch
+          fi
+          for marker in 'getenv("LLAMA_MMAP_RANDOM")' 'POSIX_FADV_RANDOM' 'numa || mmap_random'; do
+            if ! grep -qF "$marker" src/llama-mmap.cpp; then
+              echo "ERROR: missing marker: $marker"
+              exit 1
+            fi
+            echo "OK marker: $marker"
+          done
+
+      - name: Apply ggml-alloc view-parent in-place guard
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/vi
+          cat > /tmp/vi/b64.txt <<'B64_EOF'
+            LS0tIGEvZ2dtbC9zcmMvZ2dtbC1hbGxvYy5jCisrKyBiL2dnbWwvc3JjL2dnbWwtYWxsb2MuYwpA
+            QCAtMTMsNiArMTMsMTYgQEAKICNkZWZpbmUgTUFYKGEsIGIpICgoYSkgPiAoYikgPyAoYSkgOiAo
+            YikpCiAjZGVmaW5lIE1BWF9GUkVFX0JMT0NLUyAyNTYKIAorLy8gc2FmZXR5IHN3aXRjaDogcmVz
+            dG9yZSB0aGUgcHJlLTg2NmRjNjBhMyBiZWhhdmlvdXIgKG5ldmVyIHJldXNlIGEgdmlldyBwYXJl
+            bnQgaW4gcGxhY2UpCitzdGF0aWMgYm9vbCBnZ21sX2FsbG9jX2Rpc2FibGVfdmlld19pbnBsYWNl
+            KHZvaWQpIHsKKyAgICBzdGF0aWMgaW50IGNhY2hlZCA9IC0xOworICAgIGlmIChjYWNoZWQgPCAw
+            KSB7CisgICAgICAgIGNvbnN0IGNoYXIgKiBlbnYgPSBnZXRlbnYoIkdHTUxfQUxMT0NfRElTQUJM
+            RV9WSUVXX0lOUExBQ0UiKTsKKyAgICAgICAgY2FjaGVkID0gKGVudiAhPSBOVUxMICYmIGVudlsw
+            XSAhPSAnXDAnICYmIHN0cmNtcChlbnYsICIwIikgIT0gMCkgPyAxIDogMDsKKyAgICB9CisgICAg
+            cmV0dXJuIGNhY2hlZCAhPSAwOworfQorCiAvLyNkZWZpbmUgR0dNTF9BTExPQ0FUT1JfREVCVUcK
+            IAogLy8jZGVmaW5lIEFUX1BSSU5URiguLi4pIEdHTUxfTE9HX0RFQlVHKF9fVkFfQVJHU19fKQpA
+            QCAtNjU2LDcgKzY2NiwxMSBAQAogICAgICAgICAgICAgICAgICAgICBpZiAoZ2dtbF9pbXBsX2lz
+            X3ZpZXcocGFyZW50KSkgewogICAgICAgICAgICAgICAgICAgICAgICAgc3RydWN0IGdnbWxfdGVu
+            c29yICogdmlld19zcmMgPSBwYXJlbnQtPnZpZXdfc3JjOwogICAgICAgICAgICAgICAgICAgICAg
+            ICAgc3RydWN0IGhhc2hfbm9kZSAqIHZpZXdfc3JjX2huID0gZ2dtbF9nYWxsb2NyX2hhc2hfZ2V0
+            KGdhbGxvYywgdmlld19zcmMpOwotICAgICAgICAgICAgICAgICAgICAgICAgaWYgKHZpZXdfc3Jj
+            X2huLT5uX3ZpZXdzID09IDEgJiYgdmlld19zcmNfaG4tPm5fY2hpbGRyZW4gPT0gMCAmJiBwYXJl
+            bnQtPnZpZXdfb2ZmcyA9PSAwKSB7CisgICAgICAgICAgICAgICAgICAgICAgICAvLyBvbmx5IHJl
+            dXNlIHRoZSB2aWV3IHNvdXJjZSB3aGVuIGl0IGxpdmVzIGluIHRoZSBidWZmZXIgdGhpcyBub2Rl
+            IGlzIHNjaGVkdWxlZCBvbiwKKyAgICAgICAgICAgICAgICAgICAgICAgIC8vIG90aGVyd2lzZSB0
+            aGUgaW4tcGxhY2Ugd3JpdGUgd291bGQgbGFuZCBpbiBhIGJ1ZmZlciBvd25lZCBieSBhbm90aGVy
+            IGJhY2tlbmQKKyAgICAgICAgICAgICAgICAgICAgICAgIGlmICghZ2dtbF9hbGxvY19kaXNhYmxl
+            X3ZpZXdfaW5wbGFjZSgpICYmCisgICAgICAgICAgICAgICAgICAgICAgICAgICAgdmlld19zcmNf
+            aG4tPm5fdmlld3MgPT0gMSAmJiB2aWV3X3NyY19obi0+bl9jaGlsZHJlbiA9PSAwICYmIHBhcmVu
+            dC0+dmlld19vZmZzID09IDAgJiYKKyAgICAgICAgICAgICAgICAgICAgICAgICAgICB2aWV3X3Ny
+            Y19obi0+YnVmZmVyX2lkID09IGJ1ZmZlcl9pZCkgewogICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgIEFUX1BSSU5URigicmV1c2luZyB2aWV3IHBhcmVudCAlcyAoJXMpIGZvciAlc1xuIiwgcGFy
+            ZW50LT5uYW1lLCB2aWV3X3NyYy0+bmFtZSwgbm9kZS0+bmFtZSk7CiAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgaG4tPmJ1ZmZlcl9pZCA9IHZpZXdfc3JjX2huLT5idWZmZXJfaWQ7CiAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgaG4tPmFkZHIgPSB2aWV3X3NyY19obi0+YWRkcjsK
+          B64_EOF
+          tr -d '[:space:]' < /tmp/vi/b64.txt | base64 -d > /tmp/vi/view-inplace-fix.patch
+          echo "patch bytes: $(wc -c < /tmp/vi/view-inplace-fix.patch)"
+          if git apply --check -p1 /tmp/vi/view-inplace-fix.patch 2>/dev/null; then
+            git apply -p1 /tmp/vi/view-inplace-fix.patch
+          else
+            echo "::warning::view-inplace patch does not apply cleanly, trying 3-way"
+            git apply -3 -p1 /tmp/vi/view-inplace-fix.patch
+          fi
+          for marker in 'ggml_alloc_disable_view_inplace' 'view_src_hn->buffer_id == buffer_id' 'GGML_ALLOC_DISABLE_VIEW_INPLACE'; do
+            if ! grep -qF "$marker" ggml/src/ggml-alloc.c; then
+              echo "ERROR: missing marker: $marker"
+              exit 1
+            fi
+            echo "OK marker: $marker"
+          done
+
+      - name: Apply Dory F32 scales patch (load-time BF16->F32, no per-token casts)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ds
+          cat > /tmp/ds/b64.txt <<'B64_EOF'
+            ZGlmZiAtcnVOIGEvc3JjL2xsYW1hLW1vZGVsLmNwcCBiL3NyYy9sbGFtYS1tb2RlbC5jcHAKLS0t
+            IGEvc3JjL2xsYW1hLW1vZGVsLmNwcAkyMDI2LTEyLTE5IDAyOjE4OjA3LjU1OTg4MjAwMCArMDgw
+            MAorKysgYi9zcmMvbGxhbWEtbW9kZWwuY3BwCTIwMjYtMTItMTkgMDI6MTg6MzEuNDg5ODgyMDAw
+            ICswODAwCkBAIC0yMTk1LDYgKzIxOTUsNyBAQAogICAgIH0KIAogICAgIGxvYWRfdGVuc29yc19o
+            YWRhbWFyZCgpOworICAgIHBvc3RfbG9hZF90ZW5zb3JzKCk7CiAKICAgICByZXR1cm4gdHJ1ZTsK
+            IH0KQEAgLTQzODEsNiArNDM4Miw1NyBAQAogICAgIH0KIH0KIAorLy8gbWFrZSBhbiBGMzIgY29w
+            eSBvZiBhIEJGMTYgd2VpZ2h0IHRlbnNvciBpbiBpdHMgb3duIGJ1ZmZlciAodXNlZCBmb3Igc21h
+            bGwgcGVyLWxheWVyIHNjYWxlIHRlbnNvcnMpCitnZ21sX3RlbnNvciAqIGxsYW1hX21vZGVsX2Jh
+            c2U6OmNvbnZlcnRfdGVuc29yX2JmMTZfdG9fZjMyKGdnbWxfdGVuc29yICogc3JjLCBjb25zdCBn
+            Z21sX3RlbnNvciAqIGxpa2UpIHsKKyAgICBpZiAoIXNyYyB8fCBzcmMtPnR5cGUgIT0gR0dNTF9U
+            WVBFX0JGMTYgfHwgc3JjLT5idWZmZXIgPT0gbnVsbHB0cikgeworICAgICAgICByZXR1cm4gc3Jj
+            OworICAgIH0KKworICAgIGdnbWxfYmFja2VuZF9idWZmZXJfdHlwZV90IGJ1ZnQgPSBudWxscHRy
+            OworICAgIGlmIChsaWtlICYmIGxpa2UtPmJ1ZmZlcikgeworICAgICAgICBidWZ0ID0gZ2dtbF9i
+            YWNrZW5kX2J1ZmZlcl9nZXRfdHlwZShsaWtlLT5idWZmZXIpOworICAgICAgICBpZiAoZ2dtbF9i
+            YWNrZW5kX2Rldl90IGRldiA9IGdnbWxfYmFja2VuZF9idWZ0X2dldF9kZXZpY2UoYnVmdCkpIHsK
+            KyAgICAgICAgICAgIGlmIChnZ21sX2JhY2tlbmRfZGV2X3R5cGUoZGV2KSA9PSBHR01MX0JBQ0tF
+            TkRfREVWSUNFX1RZUEVfQ1BVKSB7CisgICAgICAgICAgICAgICAgYnVmdCA9IGdnbWxfYmFja2Vu
+            ZF9kZXZfYnVmZmVyX3R5cGUoZGV2KTsKKyAgICAgICAgICAgIH0KKyAgICAgICAgfQorICAgIH0K
+            KyAgICBpZiAoIWJ1ZnQpIHsKKyAgICAgICAgYnVmdCA9IGdnbWxfYmFja2VuZF9idWZmZXJfZ2V0
+            X3R5cGUoc3JjLT5idWZmZXIpOworICAgIH0KKworICAgIGdnbWxfaW5pdF9wYXJhbXMgcGFyYW1z
+            ID0geworICAgICAgICAvKi5tZW1fc2l6ZSAgID0qLyBnZ21sX3RlbnNvcl9vdmVyaGVhZCgpICsg
+            NjQsCisgICAgICAgIC8qLm1lbV9idWZmZXIgPSovIG51bGxwdHIsCisgICAgICAgIC8qLm5vX2Fs
+            bG9jICAgPSovIHRydWUsCisgICAgfTsKKyAgICBnZ21sX2NvbnRleHRfcHRyIGN0eCB7IGdnbWxf
+            aW5pdChwYXJhbXMpIH07CisgICAgaWYgKCFjdHgpIHsKKyAgICAgICAgdGhyb3cgc3RkOjpydW50
+            aW1lX2Vycm9yKCJmYWlsZWQgdG8gY3JlYXRlIEYzMiBzY2FsZSB0ZW5zb3IgY29udGV4dCIpOwor
+            ICAgIH0KKworICAgIGdnbWxfdGVuc29yICogZHN0ID0gZ2dtbF9uZXdfdGVuc29yXzRkKGN0eC5n
+            ZXQoKSwgR0dNTF9UWVBFX0YzMiwgc3JjLT5uZVswXSwgc3JjLT5uZVsxXSwgc3JjLT5uZVsyXSwg
+            c3JjLT5uZVszXSk7CisgICAgY2hhciBuYW1lW0dHTUxfTUFYX05BTUVdOworICAgIHNucHJpbnRm
+            KG5hbWUsIHNpemVvZihuYW1lKSwgIiVzLmYzMiIsIHNyYy0+bmFtZSk7CisgICAgZ2dtbF9zZXRf
+            bmFtZShkc3QsIG5hbWUpOworCisgICAgZ2dtbF9iYWNrZW5kX2J1ZmZlcl9wdHIgYnVmZmVyIHsg
+            Z2dtbF9iYWNrZW5kX2FsbG9jX2N0eF90ZW5zb3JzX2Zyb21fYnVmdChjdHguZ2V0KCksIGJ1ZnQp
+            IH07CisgICAgaWYgKCFidWZmZXIpIHsKKyAgICAgICAgdGhyb3cgc3RkOjpydW50aW1lX2Vycm9y
+            KGZvcm1hdCgidW5hYmxlIHRvIGFsbG9jYXRlIEYzMiBidWZmZXIgZm9yICVzICglcykiLCBzcmMt
+            Pm5hbWUsIGdnbWxfYmFja2VuZF9idWZ0X25hbWUoYnVmdCkpKTsKKyAgICB9CisgICAgZ2dtbF9i
+            YWNrZW5kX2J1ZmZlcl9zZXRfdXNhZ2UoYnVmZmVyLmdldCgpLCBHR01MX0JBQ0tFTkRfQlVGRkVS
+            X1VTQUdFX1dFSUdIVFMpOworCisgICAgc3RkOjp2ZWN0b3I8ZmxvYXQ+IGRhdGEoKHNpemVfdCkg
+            Z2dtbF9uZWxlbWVudHMoc3JjKSk7CisgICAgbGxhbWFfdGVuc29yX3Jvd3NfdG9fZjMyKHNyYywg
+            MCwgZ2dtbF9ucm93cyhzcmMpLCBkYXRhLmRhdGEoKSk7CisgICAgZ2dtbF9iYWNrZW5kX3RlbnNv
+            cl9zZXQoZHN0LCBkYXRhLmRhdGEoKSwgMCwgZGF0YS5zaXplKCkgKiBzaXplb2YoZmxvYXQpKTsK
+            KworICAgIHN0ZDo6dmVjdG9yPGdnbWxfYmFja2VuZF9idWZmZXJfcHRyPiBidWZmZXJzOworICAg
+            IGJ1ZmZlcnMuZW1wbGFjZV9iYWNrKHN0ZDo6bW92ZShidWZmZXIpKTsKKyAgICBwaW1wbC0+Y3R4
+            c19idWZzLmVtcGxhY2VfYmFjayhzdGQ6Om1vdmUoY3R4KSwgc3RkOjptb3ZlKGJ1ZmZlcnMpKTsK
+            KworICAgIHJldHVybiBkc3Q7Cit9CisKIHVpbnQzMl90IGxsYW1hX21vZGVsX2dldF90b2tfZW1i
+            ZChjb25zdCBzdHJ1Y3QgbGxhbWFfbW9kZWwgKiBtb2RlbCwgZmxvYXQgKiBvdXQpIHsKICAgICBp
+            ZiAobW9kZWwtPnZvY2FiLm5fdG9rZW5zKCkgPT0gMCB8fCBtb2RlbC0+dG9rX2VtYmQgPT0gbnVs
+            bHB0cikgewogICAgICAgICByZXR1cm4gMDsKZGlmZiAtcnVOIGEvc3JjL2xsYW1hLW1vZGVsLmgg
+            Yi9zcmMvbGxhbWEtbW9kZWwuaAotLS0gYS9zcmMvbGxhbWEtbW9kZWwuaAkyMDI2LTEyLTE5IDAy
+            OjE4OjA3LjU1ODg4MjAwMCArMDgwMAorKysgYi9zcmMvbGxhbWEtbW9kZWwuaAkyMDI2LTEyLTE5
+            IDAyOjE4OjMxLjQ3NTg4MjAwMCArMDgwMApAQCAtMTA5OSw2ICsxMDk5LDkgQEAKICAgICAvLyBv
+            cHRpb25hbCwgcnVucyBhZnRlciB0aGUgc2NhbGUgcGFzcwogICAgIHZpcnR1YWwgdm9pZCBwb3N0
+            X2FyY2hfdGVuc29ycyhsbGFtYV9tb2RlbF9sb2FkZXIgJikge30KIAorICAgIC8vIG9wdGlvbmFs
+            LCBydW5zIGFmdGVyIHRoZSB3ZWlnaHQgZGF0YSBoYXMgYmVlbiBsb2FkZWQKKyAgICB2aXJ0dWFs
+            IHZvaWQgcG9zdF9sb2FkX3RlbnNvcnMoKSB7fQorCiBwcm90ZWN0ZWQ6CiAgICAgbGxhbWFfbW9k
+            ZWxfcGFyYW1zIHBhcmFtczsKIApAQCAtMTE1Niw2ICsxMTU5LDkgQEAKICAgICAvLyBoZWxwZXI6
+            IG1ha2UgdGhlIHByaXNtLmhhZGFtYXJkIHJvdGF0aW9uIGFuZCBzaWduIHRlbnNvcnMgZm9yIHRo
+            ZSBmb2xkZWQgd2VpZ2h0cwogICAgIHZvaWQgbG9hZF90ZW5zb3JzX2hhZGFtYXJkKCk7CiAKKyAg
+            ICAvLyBoZWxwZXI6IHJlcGxhY2UgYSBCRjE2IHdlaWdodCB0ZW5zb3Igd2l0aCBhbiBGMzIgY29w
+            eSBpbiBpdHMgb3duIGJ1ZmZlciAoTExBTUFfRE9SWV9GMzJfU0NBTEVTKQorICAgIGdnbWxfdGVu
+            c29yICogY29udmVydF90ZW5zb3JfYmYxNl90b19mMzIoZ2dtbF90ZW5zb3IgKiBzcmMsIGNvbnN0
+            IGdnbWxfdGVuc29yICogbGlrZSk7CisKICAgICAvLyBoZWxwZXI6IHJlYWQgdGhlIFNXQSBwYXR0
+            ZXJuIGFzIG9uZSBmbGFnIHBlciBsYXllciwgb3IgYXMgYSBwZXJpb2QgZXhwYW5kZWQgYnkgc2V0
+            X3N3YV9wYXR0ZXJuCiAgICAgdm9pZCBsb2FkX3N3YV9wYXR0ZXJuKGxsYW1hX21vZGVsX2xvYWRl
+            ciAmIG1sLCB1aW50MzJfdCBuX3BhdHRlcm4sIGJvb2wgZGVuc2VfZmlyc3QgPSBmYWxzZSk7CiAK
+            ZGlmZiAtcnVOIGEvc3JjL21vZGVscy9kb3J5LmNwcCBiL3NyYy9tb2RlbHMvZG9yeS5jcHAKLS0t
+            IGEvc3JjL21vZGVscy9kb3J5LmNwcAkyMDI2LTEyLTE5IDAyOjE4OjA3LjU1Njg4MjAwMCArMDgw
+            MAorKysgYi9zcmMvbW9kZWxzL2RvcnkuY3BwCTIwMjYtMTItMTkgMDI6MTg6MzEuNDk1ODgyMDAw
+            ICswODAwCkBAIC0xLDYgKzEsOSBAQAogI2luY2x1ZGUgIm1vZGVscy5oIgorI2luY2x1ZGUgImxs
+            YW1hLWltcGwuaCIKIAorI2luY2x1ZGUgPGNzdGRsaWI+CiAjaW5jbHVkZSA8c3RkZXhjZXB0Pgor
+            I2luY2x1ZGUgPHVub3JkZXJlZF9tYXA+CiAKIHZvaWQgbGxhbWFfbW9kZWxfZG9yeTo6bG9hZF9h
+            cmNoX2hwYXJhbXMobGxhbWFfbW9kZWxfbG9hZGVyICYgbWwpIHsKICAgICBtbC5nZXRfa2V5KExM
+            TV9LVl9JTlBVVF9MQVlFUl9DT1VOVCwgbl9pbnB1dCk7CkBAIC0yMDQsMyArMjA3LDUwIEBACiAg
+            ICAgY2IoY3VyLCAicmVzdWx0X291dHB1dCIsIC0xKTsKICAgICByZXMtPnRfbG9naXRzID0gY3Vy
+            OwogfQorCisvLyBSZXBsYWNlIHRoZSBCRjE2IHNjYWxlIHRlbnNvcnMgd2l0aCBGMzIgY29waWVz
+            IG9uY2UgYXQgbG9hZCB0aW1lLCBzbyB0aGUgZ3JhcGggbm8gbG9uZ2VyIG5lZWRzCisvLyBhIGdn
+            bWxfY2FzdCAoYmYxNiAtPiBmMzIpIGJlZm9yZSBldmVyeSBzY2FsZS4gU2V0IExMQU1BX0RPUllf
+            RjMyX1NDQUxFUz0wIHRvIHJlc3RvcmUgdGhlIGNhc3RzLgordm9pZCBsbGFtYV9tb2RlbF9kb3J5
+            Ojpwb3N0X2xvYWRfdGVuc29ycygpIHsKKyAgICBjb25zdCBjaGFyICogZW52ID0gc3RkOjpnZXRl
+            bnYoIkxMQU1BX0RPUllfRjMyX1NDQUxFUyIpOworICAgIGlmIChlbnYgJiYgZW52WzBdID09ICcw
+            JyAmJiBlbnZbMV0gPT0gJ1wwJykgeworICAgICAgICByZXR1cm47CisgICAgfQorICAgIGlmIChz
+            Y2FsZS5lbXB0eSgpKSB7CisgICAgICAgIHJldHVybjsKKyAgICB9CisKKyAgICBpbnQgY29udmVy
+            dGVkID0gMDsKKyAgICBzdGQ6OnVub3JkZXJlZF9tYXA8Z2dtbF90ZW5zb3IgKiwgZ2dtbF90ZW5z
+            b3IgKj4gY2FjaGU7CisgICAgY29uc3QgYXV0byBjb252ID0gWyZdKGdnbWxfdGVuc29yIComIHQs
+            IGNvbnN0IGdnbWxfdGVuc29yICogbGlrZSkgeworICAgICAgICBpZiAoIXQgfHwgdC0+dHlwZSAh
+            PSBHR01MX1RZUEVfQkYxNikgeworICAgICAgICAgICAgcmV0dXJuOworICAgICAgICB9CisgICAg
+            ICAgIGF1dG8gaXQgPSBjYWNoZS5maW5kKHQpOworICAgICAgICBnZ21sX3RlbnNvciAqIGYzMiA9
+            IGl0ID09IGNhY2hlLmVuZCgpID8gbnVsbHB0ciA6IGl0LT5zZWNvbmQ7CisgICAgICAgIGlmICgh
+            ZjMyKSB7CisgICAgICAgICAgICBmMzIgPSBjb252ZXJ0X3RlbnNvcl9iZjE2X3RvX2YzMih0LCBs
+            aWtlKTsKKyAgICAgICAgICAgIGNhY2hlLmVtcGxhY2UodCwgZjMyKTsKKyAgICAgICAgICAgIGlm
+            IChmMzIgIT0gdCAmJiBmMzItPnR5cGUgPT0gR0dNTF9UWVBFX0YzMikgeworICAgICAgICAgICAg
+            ICAgICsrY29udmVydGVkOworICAgICAgICAgICAgfQorICAgICAgICB9CisgICAgICAgIHQgPSBm
+            MzI7CisgICAgfTsKKworICAgIGZvciAoc2l6ZV90IGlsID0gMDsgaWwgPCBzY2FsZS5zaXplKCk7
+            ICsraWwpIHsKKyAgICAgICAgY29uc3QgaW50IHAgPSBwaHlzaWNhbFtpbF07CisgICAgICAgIGNv
+            bnN0IGF1dG8gJiBsID0gbGF5ZXJzW2lsXTsKKyAgICAgICAgYXV0byAmIHMgPSBzY2FsZVtpbF07
+            CisgICAgICAgIGlmIChwYXR0ZXJuW3BdID09ICctJykgeworICAgICAgICAgICAgY29udihzLnN1
+            dl9nYXRlLCBsLmZmbl9nYXRlKTsKKyAgICAgICAgICAgIGNvbnYocy5zdXZfdXAsICAgbC5mZm5f
+            dXApOworICAgICAgICB9IGVsc2UgeworICAgICAgICAgICAgY29udihzLnNxaywgIGwud3EpOwor
+            ICAgICAgICAgICAgY29udihzLmdhdGUsIGwud3Frdl9nYXRlKTsKKyAgICAgICAgfQorICAgICAg
+            ICBjb252KHMuYWxwaGEsIGwuZmZuX2dhdGUgPyBsLmZmbl9nYXRlIDogbC53cSk7CisgICAgfQor
+            ICAgIGNvbnYobG9naXRfc2NhbGUsIG91dHB1dCk7CisKKyAgICBMTEFNQV9MT0dfSU5GTygiJXM6
+            IGNvbnZlcnRlZCAlZCBCRjE2IERvcnkgc2NhbGUgdGVuc29yKHMpIHRvIEYzMlxuIiwgX19mdW5j
+            X18sIGNvbnZlcnRlZCk7Cit9CmRpZmYgLXJ1TiBhL3NyYy9tb2RlbHMvbW9kZWxzLmggYi9zcmMv
+            bW9kZWxzL21vZGVscy5oCi0tLSBhL3NyYy9tb2RlbHMvbW9kZWxzLmgJMjAyNi0xMi0xOSAwMjox
+            ODowNy41NTc4ODIwMDAgKzA4MDAKKysrIGIvc3JjL21vZGVscy9tb2RlbHMuaAkyMDI2LTEyLTE5
+            IDAyOjE4OjMxLjQ4OTg4MjAwMCArMDgwMApAQCAtMTk0LDYgKzE5NCw3IEBACiAgICAgZ2dtbF90
+            ZW5zb3IgKiBsb2dpdF9zY2FsZSA9IG51bGxwdHI7CiAgICAgdm9pZCBsb2FkX2FyY2hfaHBhcmFt
+            cyhsbGFtYV9tb2RlbF9sb2FkZXIgJiBtbCkgb3ZlcnJpZGU7CiAgICAgdm9pZCBsb2FkX2FyY2hf
+            dGVuc29ycyhsbGFtYV9tb2RlbF9sb2FkZXIgJiBtbCkgb3ZlcnJpZGU7CisgICAgdm9pZCBwb3N0
+            X2xvYWRfdGVuc29ycygpIG92ZXJyaWRlOwogICAgIHN0cnVjdCBncmFwaCA6IHB1YmxpYyBsbG1f
+            Z3JhcGhfY29udGV4dCB7CiAgICAgICAgIGdyYXBoKGNvbnN0IGxsYW1hX21vZGVsX2RvcnkgJiBt
+            b2RlbCwgY29uc3QgbGxtX2dyYXBoX3BhcmFtcyAmIHBhcmFtcyk7CiAgICAgfTsK
+          B64_EOF
+          tr -d '[:space:]' < /tmp/ds/b64.txt | base64 -d > /tmp/ds/patch.diff
+          echo "patch bytes: $(wc -c < /tmp/ds/patch.diff)"
+          if git apply --check -p1 /tmp/ds/patch.diff 2>/dev/null; then
+            git apply -p1 /tmp/ds/patch.diff
+          else
+            echo "::warning::patch does not apply cleanly, trying 3-way"
+            git apply -3 -p1 /tmp/ds/patch.diff
+          fi
+          if ! grep -qF 'LLAMA_DORY_F32_SCALES' src/models/dory.cpp; then
+            echo "ERROR: missing marker: LLAMA_DORY_F32_SCALES"
+            exit 1
+          fi
+          echo "OK marker: LLAMA_DORY_F32_SCALES"
+          if ! grep -qF 'post_load_tensors' src/models/dory.cpp src/models/models.h src/llama-model.cpp; then
+            echo "ERROR: missing marker: post_load_tensors"
+            exit 1
+          fi
+          echo "OK marker: post_load_tensors"
+          if ! grep -qF 'convert_tensor_bf16_to_f32' src/llama-model.cpp src/llama-model.h; then
+            echo "ERROR: missing marker: convert_tensor_bf16_to_f32"
+            exit 1
+          fi
+          echo "OK marker: convert_tensor_bf16_to_f32"
+
+      - name: Apply ggml-hexagon CPY BF16->F32 patch (HTP support)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/hb
+          cat > /tmp/hb/b64.txt <<'B64_EOF'
+            ZGlmZiAtcnVOIGEvZ2dtbC9zcmMvZ2dtbC1oZXhhZ29uL2h0cC9jcHktb3BzLmMgYi9nZ21sL3Ny
+            Yy9nZ21sLWhleGFnb24vaHRwL2NweS1vcHMuYwotLS0gYS9nZ21sL3NyYy9nZ21sLWhleGFnb24v
+            aHRwL2NweS1vcHMuYwkyMDI2LTEyLTE5IDAyOjE4OjA3LjU2MDg4MjAwMCArMDgwMAorKysgYi9n
+            Z21sL3NyYy9nZ21sLWhleGFnb24vaHRwL2NweS1vcHMuYwkyMDI2LTEyLTE5IDAyOjE4OjMxLjUw
+            Mjg4MjAwMCArMDgwMApAQCAtNDE0LDYgKzQxNCw3IEBACiBERUZJTkVfQ1BZX0NPTlZFUlRfQkxP
+            Q0soZjMyX2YxNiwgaHZ4X2NvcHlfZjMyX2YxNl9hYSkKIERFRklORV9DUFlfQ09OVkVSVF9CTE9D
+            SyhpMzJfZjMyLCBodnhfY29weV9pMzJfZjMyX2FhKQogREVGSU5FX0NQWV9DT05WRVJUX0JMT0NL
+            KGYzMl9pMzIsIGh2eF9jb3B5X2YzMl9pMzJfYWEpCitERUZJTkVfQ1BZX0NPTlZFUlRfQkxPQ0so
+            ZjMyX2JmMTYsIGh2eF9jb3B5X2YzMl9iZjE2X2FhKQogCiBzdHJ1Y3QgY3B5X2NvbnZlcnRfcGlw
+            ZV9zdGF0ZSB7CiAgICAgZG1hX2FkZHJfdCAgICAgICAgICAgICBzcmMwX2RhdGE7CkBAIC01NDcs
+            NiArNTQ4LDggQEAKICAgICAgICAgdl9kc3QgPSBodnhfdmVjX2YzMl90b19mMTYodl9zcmMsIHZf
+            c3JjKTsKICAgICB9IGVsc2UgaWYgKHNyYzAtPnR5cGUgPT0gSFRQX1RZUEVfRjE2ICYmIGRzdC0+
+            dHlwZSA9PSBIVFBfVFlQRV9GMzIpIHsKICAgICAgICAgdl9kc3QgPSBRNl9WX2xvX1coaHZ4X3Zl
+            Y19mMTZfdG9fZjMyX2llZWUodl9zcmMpKTsKKyAgICB9IGVsc2UgaWYgKHNyYzAtPnR5cGUgPT0g
+            SFRQX1RZUEVfQkYxNiAmJiBkc3QtPnR5cGUgPT0gSFRQX1RZUEVfRjMyKSB7CisgICAgICAgIHZf
+            ZHN0ID0gUTZfVndfdmFzbF9Wd1IoUTZfVl9sb19XKFE2X1d3X3Z1bnBhY2tfVmgodl9zcmMpKSwg
+            MTYpOwogICAgIH0gZWxzZSB7CiAgICAgICAgIHJldHVybiBIVFBfU1RBVFVTX05PX1NVUFBPUlQ7
+            CiAgICAgfQpAQCAtNjU3LDYgKzY2MCw4IEBACiAgICAgICAgIGN0LmNvbnZlcnRfYmxvY2sgPSBj
+            cHlfY29udmVydF9ibG9ja19pMzJfZjMyOwogICAgIH0gZWxzZSBpZiAoZHN0LT50eXBlID09IEhU
+            UF9UWVBFX0YzMiAmJiBzcmMwLT50eXBlID09IEhUUF9UWVBFX0kzMikgewogICAgICAgICBjdC5j
+            b252ZXJ0X2Jsb2NrID0gY3B5X2NvbnZlcnRfYmxvY2tfZjMyX2kzMjsKKyAgICB9IGVsc2UgaWYg
+            KGRzdC0+dHlwZSA9PSBIVFBfVFlQRV9GMzIgJiYgc3JjMC0+dHlwZSA9PSBIVFBfVFlQRV9CRjE2
+            KSB7CisgICAgICAgIGN0LmNvbnZlcnRfYmxvY2sgPSBjcHlfY29udmVydF9ibG9ja19mMzJfYmYx
+            NjsKICAgICB9IGVsc2UgewogICAgICAgICByZXR1cm4gSFRQX1NUQVRVU19OT19TVVBQT1JUOwog
+            ICAgIH0KZGlmZiAtcnVOIGEvZ2dtbC9zcmMvZ2dtbC1oZXhhZ29uL2h0cC9odngtY29weS5oIGIv
+            Z2dtbC9zcmMvZ2dtbC1oZXhhZ29uL2h0cC9odngtY29weS5oCi0tLSBhL2dnbWwvc3JjL2dnbWwt
+            aGV4YWdvbi9odHAvaHZ4LWNvcHkuaAkyMDI2LTEyLTE5IDAyOjE4OjA3LjU1OTg4MjAwMCArMDgw
+            MAorKysgYi9nZ21sL3NyYy9nZ21sLWhleGFnb24vaHRwL2h2eC1jb3B5LmgJMjAyNi0xMi0xOSAw
+            MjoxODozMS40OTU4ODIwMDAgKzA4MDAKQEAgLTMyNSw0ICszMjUsNTIgQEAKICAgICBodnhfY29w
+            eV9mMzJfaTMyX2xvb3BfYm9keShIVlhfVVZlY3RvciwgSFZYX1VWZWN0b3IsIGh2eF92ZWNfc3Rv
+            cmVfdSk7CiB9CiAKKy8vLy8gYmYxNiAtPiBmcDMyIChleGFjdDogZnAzMiA9IGJmMTYgPDwgMTYp
+            CisKK3N0YXRpYyBpbmxpbmUgSFZYX1ZlY3RvclBhaXIgaHZ4X3ZlY19iZjE2X3RvX2YzMihIVlhf
+            VmVjdG9yIHYpIHsKKyAgICBjb25zdCBIVlhfVmVjdG9yUGFpciByYXcgPSBRNl9Xd192dW5wYWNr
+            X1ZoKHYpOworICAgIGNvbnN0IEhWWF9WZWN0b3IgbG8gPSBRNl9Wd192YXNsX1Z3UihRNl9WX2xv
+            X1cocmF3KSwgMTYpOworICAgIGNvbnN0IEhWWF9WZWN0b3IgaGkgPSBRNl9Wd192YXNsX1Z3UihR
+            Nl9WX2hpX1cocmF3KSwgMTYpOworICAgIHJldHVybiBRNl9XX3Zjb21iaW5lX1ZWKGhpLCBsbyk7
+            Cit9CisKKyNkZWZpbmUgaHZ4X2NvcHlfZjMyX2JmMTZfbG9vcF9ib2R5KGRzdF90eXBlLCBzcmNf
+            dHlwZSwgdmVjX3N0b3JlKSAgIFwKKyAgICBkbyB7ICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgZHN0X3R5cGUgKiBy
+            ZXN0cmljdCB2ZHN0ID0gKGRzdF90eXBlICopIGRzdDsgICAgICAgICAgICAgICAgIFwKKyAgICAg
+            ICAgc3JjX3R5cGUgKiByZXN0cmljdCB2c3JjID0gKHNyY190eXBlICopIHNyYzsgICAgICAgICAg
+            ICAgICAgIFwKKyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgY29uc3QgdWludDMyX3QgZWxlbV9zaXpl
+            ID0gc2l6ZW9mKHVpbnQxNl90KTsgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgY29uc3QgdWlu
+            dDMyX3QgZXB2ICA9IDEyOCAvIGVsZW1fc2l6ZTsgICAgICAgICAgICAgICAgICAgICAgIFwKKyAg
+            ICAgICAgY29uc3QgdWludDMyX3QgbnZlYyA9IG4gLyBlcHY7ICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgIFwKKyAgICAgICAgICAgICAgdWludDMyX3QgbmxvZSA9IG4gJSBlcHY7ICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgdWludDMy
+            X3QgaSA9IDA7ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwK
+            KyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgIFwKKyAgICAgICAgX1ByYWdtYSgidW5yb2xsKDQpIikgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgZm9yICg7IGkgPCBudmVjOyBp
+            KyspIHsgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgICAg
+            IEhWWF9WZWN0b3JQYWlyIHAgPSBodnhfdmVjX2JmMTZfdG9fZjMyKHZzcmNbaV0pOyAgICAgICAg
+            IFwKKyAgICAgICAgICAgIHZkc3RbaSoyXSAgID0gUTZfVl9sb19XKHApOyAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgIFwKKyAgICAgICAgICAgIHZkc3RbaSoyKzFdID0gUTZfVl9oaV9XKHAp
+            OyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgfSAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAg
+            aWYgKG5sb2UpIHsgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgIFwKKyAgICAgICAgICAgIEhWWF9WZWN0b3JQYWlyIHAgPSBodnhfdmVjX2JmMTZfdG9fZjMy
+            KHZzcmNbaV0pOyAgICAgICAgIFwKKyAgICAgICAgICAgIEhWWF9WZWN0b3IgdmQgPSBRNl9WX2xv
+            X1cocCk7ICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgICAgIGkgPSAyICog
+            aTsgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAg
+            ICAgICAgIGlmIChubG9lID49IDMyKSB7ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgIFwKKyAgICAgICAgICAgICAgICB2ZHN0W2ldID0gdmQ7ICAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgICAgICAgICBubG9lIC09IDMyOyArK2k7
+            IHZkID0gUTZfVl9oaV9XKHApOyAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgICAgIH0gICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAg
+            ICAgICAgICAgIGlmIChubG9lKSB7ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgIFwKKyAgICAgICAgICAgICAgICB2ZWNfc3RvcmUoKHZvaWQgKikgJnZkc3RbaV0s
+            IG5sb2UgKiBzaXplb2YoZmxvYXQpLCB2ZCk7IFwKKyAgICAgICAgICAgIH0gICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFwKKyAgICAgICAgfSAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            IFwKKyAgICB9IHdoaWxlICgwKQorCisvLyBjb3B5L2NvbnZlcnQgbiBiZjE2IGVsZW1lbnRzIGlu
+            dG8gbiBmcDMyIGVsZW1lbnRzIDogZGVzdGluYXRpb24gYW5kIHNvdXJjZSBhcmUgYWxpZ25lZAor
+            c3RhdGljIGlubGluZSB2b2lkIGh2eF9jb3B5X2YzMl9iZjE2X2FhKHVpbnQ4X3QgKiByZXN0cmlj
+            dCBkc3QsIGNvbnN0IHVpbnQ4X3QgKiByZXN0cmljdCBzcmMsIHVpbnQzMl90IG4pIHsKKyAgICBh
+            c3NlcnQoKHVuc2lnbmVkIGxvbmcpIGRzdCAlIDEyOCA9PSAwKTsKKyAgICBhc3NlcnQoKHVuc2ln
+            bmVkIGxvbmcpIHNyYyAlIDEyOCA9PSAwKTsKKyAgICBodnhfY29weV9mMzJfYmYxNl9sb29wX2Jv
+            ZHkoSFZYX1ZlY3RvciwgSFZYX1ZlY3RvciwgaHZ4X3ZlY19zdG9yZV9hKTsKK30KKwogI2VuZGlm
+            IC8vIEhWWF9DT1BZX0gKZGlmZiAtcnVOIGEvZ2dtbC9zcmMvZ2dtbC1oZXhhZ29uL2h0cC1rcGFy
+            YW1zLmNwcCBiL2dnbWwvc3JjL2dnbWwtaGV4YWdvbi9odHAta3BhcmFtcy5jcHAKLS0tIGEvZ2dt
+            bC9zcmMvZ2dtbC1oZXhhZ29uL2h0cC1rcGFyYW1zLmNwcAkyMDI2LTEyLTE5IDAyOjE4OjA3LjU2
+            MTg4MjAwMCArMDgwMAorKysgYi9nZ21sL3NyYy9nZ21sLWhleGFnb24vaHRwLWtwYXJhbXMuY3Bw
+            CTIwMjYtMTItMTkgMDI6MTg6NTMuNDI1ODgyMDAwICswODAwCkBAIC02LDYgKzYsNyBAQAogCiAj
+            aW5jbHVkZSA8YWxnb3JpdGhtPgogI2luY2x1ZGUgPGNtYXRoPgorI2luY2x1ZGUgPGNzdGRsaWI+
+            CiAjaW5jbHVkZSA8Y3N0cmluZz4KIAogI2lmbmRlZiBNX0xPRzJFCkBAIC0zODg2LDYgKzM4ODcs
+            MTQgQEAKICAgICByZXR1cm4gdHJ1ZTsKIH0KIAorc3RhdGljIGJvb2wgaHRwX2NweV9iZjE2X2Vu
+            YWJsZWQoKSB7CisgICAgc3RhdGljIGNvbnN0IGJvb2wgZW5hYmxlZCA9IFtdKCkgeworICAgICAg
+            ICBjb25zdCBjaGFyICogZW52ID0gZ2V0ZW52KCJHR01MX0hFWEFHT05fQ1BZX0JGMTYiKTsKKyAg
+            ICAgICAgcmV0dXJuICEoZW52ICYmIGVudlswXSA9PSAnMCcgJiYgZW52WzFdID09ICdcMCcpOwor
+            ICAgIH0oKTsKKyAgICByZXR1cm4gZW5hYmxlZDsKK30KKwogc3RhdGljIGJvb2wgaHRwX2twYXJh
+            bXNfc29sdmVfY3B5KAogICAgIGNvbnN0IHN0cnVjdCBnZ21sX2hleGFnb25fc2Vzc2lvbiAqIHNl
+            c3MsCiAgICAgY29uc3Qgc3RydWN0IGdnbWxfdGVuc29yICogb3AsCkBAIC0zOTAxLDExICszOTEw
+            LDE1IEBACiAgICAgICAgIHJldHVybiBmYWxzZTsKICAgICB9CiAKLSAgICBpZiAoc3JjMC0+dHlw
+            ZSAhPSBHR01MX1RZUEVfRjMyICYmIHNyYzAtPnR5cGUgIT0gR0dNTF9UWVBFX0YxNiAmJiBzcmMw
+            LT50eXBlICE9IEdHTUxfVFlQRV9JMzIpIHsKLSAgICAgICAgcmV0dXJuIGZhbHNlOwotICAgIH0K
+            LSAgICBpZiAoZHN0LT50eXBlICE9IEdHTUxfVFlQRV9GMzIgJiYgZHN0LT50eXBlICE9IEdHTUxf
+            VFlQRV9GMTYgJiYgZHN0LT50eXBlICE9IEdHTUxfVFlQRV9JMzIpIHsKLSAgICAgICAgcmV0dXJu
+            IGZhbHNlOworICAgIGNvbnN0IGJvb2wgYmYxNl90b19mMzIgPSBodHBfY3B5X2JmMTZfZW5hYmxl
+            ZCgpICYmCisgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNyYzAtPnR5cGUgPT0gR0dNTF9U
+            WVBFX0JGMTYgJiYgZHN0LT50eXBlID09IEdHTUxfVFlQRV9GMzI7CisgICAgaWYgKCFiZjE2X3Rv
+            X2YzMikgeworICAgICAgICBpZiAoc3JjMC0+dHlwZSAhPSBHR01MX1RZUEVfRjMyICYmIHNyYzAt
+            PnR5cGUgIT0gR0dNTF9UWVBFX0YxNiAmJiBzcmMwLT50eXBlICE9IEdHTUxfVFlQRV9JMzIpIHsK
+            KyAgICAgICAgICAgIHJldHVybiBmYWxzZTsKKyAgICAgICAgfQorICAgICAgICBpZiAoZHN0LT50
+            eXBlICE9IEdHTUxfVFlQRV9GMzIgJiYgZHN0LT50eXBlICE9IEdHTUxfVFlQRV9GMTYgJiYgZHN0
+            LT50eXBlICE9IEdHTUxfVFlQRV9JMzIpIHsKKyAgICAgICAgICAgIHJldHVybiBmYWxzZTsKKyAg
+            ICAgICAgfQogICAgIH0KIAogICAgIGNvbnN0IGludDY0X3QgbmVsZW1fc3JjID0gZ2dtbF9uZWxl
+            bWVudHMoc3JjMCk7CkBAIC0zOTM0LDcgKzM5NDcsOCBAQAogICAgICAgICBpZiAoKHNyYzAtPnR5
+            cGUgPT0gR0dNTF9UWVBFX0YzMiAmJiBkc3QtPnR5cGUgPT0gR0dNTF9UWVBFX0kzMikgfHwKICAg
+            ICAgICAgICAgIChzcmMwLT50eXBlID09IEdHTUxfVFlQRV9JMzIgJiYgZHN0LT50eXBlID09IEdH
+            TUxfVFlQRV9GMzIpIHx8CiAgICAgICAgICAgICAoc3JjMC0+dHlwZSA9PSBHR01MX1RZUEVfRjMy
+            ICYmIGRzdC0+dHlwZSA9PSBHR01MX1RZUEVfRjE2KSB8fAotICAgICAgICAgICAgKHNyYzAtPnR5
+            cGUgPT0gR0dNTF9UWVBFX0YxNiAmJiBkc3QtPnR5cGUgPT0gR0dNTF9UWVBFX0YzMikpIHsKKyAg
+            ICAgICAgICAgIChzcmMwLT50eXBlID09IEdHTUxfVFlQRV9GMTYgJiYgZHN0LT50eXBlID09IEdH
+            TUxfVFlQRV9GMzIpIHx8CisgICAgICAgICAgICBiZjE2X3RvX2YzMikgewogICAgICAgICAgICAg
+            a3BhcmFtcy0+a2VybmVsX3R5cGUgPSBIVFBfQ09QWV9LRVJORUxfU0NBTEFSOwogICAgICAgICAg
+            ICAgcmV0dXJuIHRydWU7CiAgICAgICAgIH0KQEAgLTQwMTIsNyArNDAyNiw4IEBACiAgICAgY29u
+            c3QgYm9vbCB2YWxpZF9jb252ZXJzaW9uID0gKHNyYzAtPnR5cGUgPT0gR0dNTF9UWVBFX0YzMiAm
+            JiBkc3QtPnR5cGUgPT0gR0dNTF9UWVBFX0YxNikgfHwKICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAoc3JjMC0+dHlwZSA9PSBHR01MX1RZUEVfRjE2ICYmIGRzdC0+dHlwZSA9PSBH
+            R01MX1RZUEVfRjMyKSB8fAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIChzcmMw
+            LT50eXBlID09IEdHTUxfVFlQRV9GMzIgJiYgZHN0LT50eXBlID09IEdHTUxfVFlQRV9JMzIpIHx8
+            Ci0gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKHNyYzAtPnR5cGUgPT0gR0dNTF9U
+            WVBFX0kzMiAmJiBkc3QtPnR5cGUgPT0gR0dNTF9UWVBFX0YzMik7CisgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICAgICAgKHNyYzAtPnR5cGUgPT0gR0dNTF9UWVBFX0kzMiAmJiBkc3QtPnR5
+            cGUgPT0gR0dNTF9UWVBFX0YzMikgfHwKKyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICBiZjE2X3RvX2YzMjsKICAgICBpZiAoIXZhbGlkX2NvbnZlcnNpb24pIHsKICAgICAgICAgcmV0
+            dXJuIGZhbHNlOwogICAgIH0K
+          B64_EOF
+          tr -d '[:space:]' < /tmp/hb/b64.txt | base64 -d > /tmp/hb/patch.diff
+          echo "patch bytes: $(wc -c < /tmp/hb/patch.diff)"
+          if git apply --check -p1 /tmp/hb/patch.diff 2>/dev/null; then
+            git apply -p1 /tmp/hb/patch.diff
+          else
+            echo "::warning::patch does not apply cleanly, trying 3-way"
+            git apply -3 -p1 /tmp/hb/patch.diff
+          fi
+          if ! grep -qF 'hvx_copy_f32_bf16_aa' ggml/src/ggml-hexagon/htp/hvx-copy.h ggml/src/ggml-hexagon/htp/cpy-ops.c; then
+            echo "ERROR: missing marker: hvx_copy_f32_bf16_aa"
+            exit 1
+          fi
+          echo "OK marker: hvx_copy_f32_bf16_aa"
+          if ! grep -qF 'cpy_convert_block_f32_bf16' ggml/src/ggml-hexagon/htp/cpy-ops.c; then
+            echo "ERROR: missing marker: cpy_convert_block_f32_bf16"
+            exit 1
+          fi
+          echo "OK marker: cpy_convert_block_f32_bf16"
+          if ! grep -qF 'GGML_HEXAGON_CPY_BF16' ggml/src/ggml-hexagon/htp-kparams.cpp; then
+            echo "ERROR: missing marker: GGML_HEXAGON_CPY_BF16"
+            exit 1
+          fi
+          echo "OK marker: GGML_HEXAGON_CPY_BF16"
+
+      - name: Record upstream commit
+        run: echo "UPSTREAM_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build Android CPU + Hexagon only
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+              set -euo pipefail
+              cd /workspace
+
+              echo "=== Toolchain environment ==="
+              echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+              echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+              echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+
+              cp docs/backend/snapdragon/CMakeUserPresets.json .
+              rm -rf build-snapdragon pkg-snapdragon
+
+              echo "=== Configure: CPU + Hexagon only ==="
+              cmake --preset arm64-android-snapdragon-release \
+                -B build-snapdragon \
+                -DBUILD_SHARED_LIBS=ON \
+                -DGGML_HEXAGON=ON \
+                -DGGML_OPENCL=OFF \
+                -DGGML_VULKAN=OFF \
+                -DGGML_OPENMP=OFF \
+                -DGGML_LLAMAFILE=OFF \
+                -DGGML_CPU_REPACK=ON \
+                -DLLAMA_BUILD_TESTS=OFF \
+                -DLLAMA_BUILD_EXAMPLES=ON \
+                -DLLAMA_BUILD_SERVER=ON
+
+              echo "=== Verify configured backends ==="
+              grep -E "^(GGML_HEXAGON|GGML_OPENCL|GGML_VULKAN|GGML_CPU_REPACK):" build-snapdragon/CMakeCache.txt || true
+              grep -q "^GGML_HEXAGON:BOOL=ON$" build-snapdragon/CMakeCache.txt
+              grep -q "^GGML_OPENCL:BOOL=OFF$" build-snapdragon/CMakeCache.txt
+              grep -q "^GGML_VULKAN:BOOL=OFF$" build-snapdragon/CMakeCache.txt
+              grep -q "^GGML_CPU_REPACK:BOOL=ON$" build-snapdragon/CMakeCache.txt
+
+              echo "=== Build ==="
+              cmake --build build-snapdragon --parallel 2
+
+              echo "=== Install ==="
+              cmake --install build-snapdragon \
+                --prefix pkg-snapdragon/llama.cpp
+
+              echo "=== Verify package ==="
+              test -f pkg-snapdragon/llama.cpp/bin/llama-cli
+              test -f pkg-snapdragon/llama.cpp/lib/libggml-cpu.so
+              test -f pkg-snapdragon/llama.cpp/lib/libggml-hexagon.so
+              test -f pkg-snapdragon/llama.cpp/lib/libggml-htp-v81.so
+
+              if find pkg-snapdragon/llama.cpp -name "libggml-opencl.so" -print -quit | grep -q .; then
+                echo "ERROR: OpenCL backend was unexpectedly built"
+                exit 1
+              fi
+
+              if find pkg-snapdragon/llama.cpp -name "libggml-vulkan.so" -print -quit | grep -q .; then
+                echo "ERROR: Vulkan backend was unexpectedly built"
+                exit 1
+              fi
+
+              mkdir -p pkg-snapdragon/llama.cpp/scripts
+              printf "%s\n" \
+                "#!/data/data/com.termux/files/usr/bin/bash" \
+                "set -e" \
+                "BASE=\"\$(cd \"\$(dirname \"\$0\")/..\" && pwd)\"" \
+                "export LD_LIBRARY_PATH=\"\$BASE/lib:/vendor/lib64:/vendor/lib:\${LD_LIBRARY_PATH:-}\"" \
+                "export ADSP_LIBRARY_PATH=\"\$BASE/lib:\${ADSP_LIBRARY_PATH:-}\"" \
+                "export GGML_HEXAGON_ARCH=\"\${GGML_HEXAGON_ARCH:-81}\"" \
+                "export GGML_HEXAGON_NDEV=\"\${GGML_HEXAGON_NDEV:-1}\"" \
+                "cd \"\$BASE/lib\"" \
+                "exec \"\$BASE/bin/llama-cli\" \"\$@\"" \
+                > pkg-snapdragon/llama.cpp/scripts/run-termux.sh
+              chmod +x pkg-snapdragon/llama.cpp/scripts/run-termux.sh
+
+              echo "=== Installed files ==="
+              find pkg-snapdragon/llama.cpp -maxdepth 2 -type f | sort
+
+              echo "=== ELF dependencies ==="
+              readelf -d pkg-snapdragon/llama.cpp/bin/llama-cli | grep NEEDED || true
+            '
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          cd pkg-snapdragon
+          tar -czf "../$PACKAGE_FILE" llama.cpp
+
+      - name: Create build metadata
+        run: |
+          set -euo pipefail
+          sha256sum "$PACKAGE_FILE" > SHA256SUMS
+          printf '%s\n' \
+            "repository=$GITHUB_REPOSITORY" \
+            "commit=$UPSTREAM_SHA" \
+            "ref=$GITHUB_REF_NAME" \
+            "dory_source=ggml-org/llama.cpp#30306 refs/pull/30306/head" \
+            "htp_patches=dory-f32-scales+hexagon-cpy-bf16" \
+            "run_id=$GITHUB_RUN_ID" \
+            "run_number=$GITHUB_RUN_NUMBER" \
+            "run_url=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > BUILD_INFO.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama.cpp-android-hexagon-dory-htp
+          path: |
+            ${{ env.PACKAGE_FILE }}
+            SHA256SUMS
+            BUILD_INFO.txt
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish rolling Termux release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          printf '%s\n' \
+            "Rolling Android CPU + Hexagon build with Dory support (llama.cpp PR #30306) plus HTP fixes: load-time F32 Dory scales (LLAMA_DORY_F32_SCALES=0 to disable) and BF16->F32 CPY on HTP (GGML_HEXAGON_CPY_BF16=0 to disable)." \
+            "" \
+            "Upstream commit: $UPSTREAM_SHA" \
+            "Ref: $GITHUB_REF_NAME" \
+            "Dory source: ggml-org/llama.cpp#30306 (refs/pull/30306/head)" \
+            "Actions run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "" \
+            "The tag is a stable download location. BUILD_INFO.txt identifies the actual source commit." \
+            > "$notes_file"
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "llama.cpp Android Hexagon phone latest" \
+              --notes-file "$notes_file" \
+              --prerelease
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "llama.cpp Android Hexagon phone latest" \
+              --notes-file "$notes_file" \
+              --prerelease
+          fi
+
+          gh release upload "$RELEASE_TAG" \
+            "$PACKAGE_FILE" SHA256SUMS BUILD_INFO.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
