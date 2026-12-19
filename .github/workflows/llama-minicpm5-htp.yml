@@ -1,4 +1,4 @@
-name: Build llama.cpp Android CPU + Hexagon (MiniCPM5-15B)
+name: Build llama.cpp-omni Android CPU + Hexagon (MiniCPM5-15B LES/LCO)
 
 on:
   workflow_dispatch:
@@ -7,31 +7,33 @@ permissions:
   contents: write
 
 env:
-  PACKAGE_FILE: llama.cpp-android-hexagon-minicpm5-htp.tar.gz
-  RELEASE_TAG: llama-android-hexagon-minicpm5-htp-latest
+  PACKAGE_FILE: llama.cpp-android-hexagon-minicpm5-lco.tar.gz
+  RELEASE_TAG: llama-android-hexagon-minicpm5-lco-latest
 
 jobs:
   build:
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Checkout llama.cpp (upstream)
+      - name: Checkout tc-mb/llama.cpp-omni (pinned)
         uses: actions/checkout@v4
         with:
-          repository: ggml-org/llama.cpp
-          ref: master
+          repository: tc-mb/llama.cpp-omni
+          ref: d999174973c6e35054779af91d7641c23f7dcfab
           fetch-depth: 1
 
-      - name: Verify MiniCPM5 MoE + Hexagon MoE support
+      - name: Verify tc-mb llama.cpp-omni LES/LCO + MiniCPM5 MoE support
         run: |
           set -euo pipefail
           test -f src/models/minicpm5-moe.cpp
-          test -f ggml/src/ggml-hexagon/htp-fusion.cpp
+          test -f src/llama-moe-slot.cpp
+          test -f docs/backend/snapdragon/CMakeUserPresets.json
           grep -q "LLM_ARCH_MINICPM5_MOE" src/llama-arch.h
           grep -q '"minicpm5_moe"' src/llama-arch.cpp
-          grep -q "MUL_MAT_ID_NX" ggml/src/ggml-hexagon/htp-fusion.cpp
-          grep -q "GGML_TYPE_Q4_K" ggml/src/ggml-hexagon/htp-kparams.cpp
-          echo "OK: MiniCPM5 MoE + Hexagon K-quant/MUL_MAT_ID support present"
+          grep -q -- "--moe-slot-bank" common/arg.cpp
+          grep -q -- "--moe-predictor" common/arg.cpp
+          grep -q "expert_major_packed" src/llama-model.cpp src/llama-moe-slot.cpp
+          echo "OK: tc-mb/llama.cpp-omni LES/LCO + MiniCPM5 MoE + Hexagon preset present"
       - name: Record upstream commit
         run: echo "UPSTREAM_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
@@ -65,7 +67,8 @@ jobs:
                 -DGGML_LLAMAFILE=OFF \
                 -DGGML_CPU_REPACK=ON \
                 -DLLAMA_BUILD_TESTS=OFF \
-                -DLLAMA_BUILD_EXAMPLES=ON \
+                -DLLAMA_BUILD_EXAMPLES=OFF \
+                -DLLAMA_BUILD_TOOLS=ON \
                 -DLLAMA_BUILD_SERVER=ON
 
               echo "=== Verify configured backends ==="
@@ -138,14 +141,14 @@ jobs:
             "run_number=$GITHUB_RUN_NUMBER" \
             "run_url=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            "model_support=minicpm5_moe" \
-            "htp_patches=upstream-master" \
+            "model_support=minicpm5_moe+LCO_LES" \
+            "source=tc-mb/llama.cpp-omni" \
             > BUILD_INFO.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama.cpp-android-hexagon-minicpm5-htp
+          name: llama.cpp-android-hexagon-minicpm5-lco
           path: |
             ${{ env.PACKAGE_FILE }}
             SHA256SUMS
@@ -161,8 +164,8 @@ jobs:
           notes_file="$(mktemp)"
           trap 'rm -f "$notes_file"' EXIT
           printf '%s\n' \
-            "Rolling Android CPU + Hexagon build for MiniCPM5-15B-A2.5B (minicpm5_moe)." \
-            "Upstream master already includes MiniCPM5 MoE (PR #32644) and the Hexagon backend with K-quant + MUL_MAT_ID MoE support." \
+            "Android CPU + Hexagon build of tc-mb/llama.cpp-omni for MiniCPM5-15B-A2.5B LES/LCO (Q3_gud-LCO repacked GGUF)." \
+            "Supports --moe-slot-bank / --moe-predictor (LES lookahead expert prefetch). Note: the K-quant LES experts run on CPU; Hexagon does not accelerate Q3_K/Q4_K weights in this fork." \
             "" \
             "Upstream commit: $UPSTREAM_SHA" \
             "Ref: $GITHUB_REF_NAME" \
