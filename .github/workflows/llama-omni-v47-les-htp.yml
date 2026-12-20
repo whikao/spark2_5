@@ -673,7 +673,37 @@ jobs:
             KSB8fCBnZ21sX2lzX3ZpZXcoc3JjMCkpIHsKKyAgICAgICAgICAgIGlmICghZ2dtbF9pc19jb250aWd1b3VzKHNyYzApIHx8IGdn
             bWxfaXNfcGVybXV0ZWQoc3JjMCkgfHwgKGdnbWxfaXNfdmlldyhzcmMwKSAmJiAhYWxsb3dfdGlsZWRfdmlldykpIHsKICAgICAg
             ICAgICAgICAgICByZXR1cm4gZmFsc2U7CiAgICAgICAgICAgICB9CiAgICAgICAgICAgICByZXR1cm4gc3JjMC0+bmVbMF0gPj0g
-            MzIgJiYgKHNyYzAtPm5lWzBdICUgMzIgPT0gMCkgJiYgc3JjMC0+bmVbM10gPT0gMTsK
+            MzIgJiYgKHNyYzAtPm5lWzBdICUgMzIgPT0gMCkgJiYgc3JjMC0+bmVbM10gPT0gMTsKZGlmZiAtLWdpdCBhL2dnbWwvc3JjL2dn
+            bWwtaGV4YWdvbi9nZ21sLWhleGFnb24uY3BwIGIvZ2dtbC9zcmMvZ2dtbC1oZXhhZ29uL2dnbWwtaGV4YWdvbi5jcHAKLS0tIGEv
+            Z2dtbC9zcmMvZ2dtbC1oZXhhZ29uL2dnbWwtaGV4YWdvbi5jcHAKKysrIGIvZ2dtbC9zcmMvZ2dtbC1oZXhhZ29uL2dnbWwtaGV4
+            YWdvbi5jcHAKQEAgLTI3MTgsNiArMjcxOCwzNyBAQAogfQogCiBzdGF0aWMgdm9pZCBnZ21sX2JhY2tlbmRfaGV4YWdvbl9zbG90
+            X3BhY2sodWludDhfdCAqIGRzdCwgY29uc3Qgdm9pZCAqIHNyYywgZW51bSBnZ21sX3R5cGUgdHlwZSwgaW50NjRfdCBuZTAsIGlu
+            dDY0X3QgbmUxKSB7CisgICAgY29uc3Qgc2l6ZV90IHN0cmlkZSA9IGdnbWxfYmFja2VuZF9oZXhhZ29uX3Nsb3Rfc3RyaWRlKHR5
+            cGUsIG5lMCwgbmUxKTsKKyAgICBpZiAoc3RyaWRlID09IDApIHsKKyAgICAgICAgZ2dtbF90ZW5zb3IgdG1wOworICAgICAgICBt
+            ZW1zZXQoJnRtcCwgMCwgc2l6ZW9mKHRtcCkpOworICAgICAgICB0bXAudHlwZSAgPSB0eXBlOworICAgICAgICB0bXAubmVbMF0g
+            PSBuZTA7CisgICAgICAgIHRtcC5uZVsxXSA9IG5lMTsKKyAgICAgICAgdG1wLm5lWzJdID0gMTsKKyAgICAgICAgdG1wLm5lWzNd
+            ID0gMTsKKyAgICAgICAgdG1wLm5iWzBdID0gZ2dtbF90eXBlX3NpemUodHlwZSk7CisgICAgICAgIHRtcC5uYlsxXSA9IGdnbWxf
+            cm93X3NpemUodHlwZSwgbmUwKTsKKyAgICAgICAgdG1wLm5iWzJdID0gdG1wLm5iWzFdICogbmUxOworICAgICAgICB0bXAubmJb
+            M10gPSB0bXAubmJbMl07CisgICAgICAgIHRtcC5kYXRhICA9IGRzdDsKKyAgICAgICAgdG1wLm9wICAgID0gR0dNTF9PUF9OT05F
+            OworICAgICAgICBodHBfcmVwYWNrX3RlbnNvcl90aWxlZF9zaW5nbGUoJnRtcCwgc3JjLCBnZ21sX25ieXRlcygmdG1wKSk7Cisg
+            ICAgICAgIHJldHVybjsKKyAgICB9CisgICAgLy8gc2xvdF9wYWNrX3N0cmVhbTogcGFjayBpbnRvIGEgY2FjaGVkIHRocmVhZC1s
+            b2NhbCBidWZmZXIgZmlyc3QsIHRoZW4gc3RyZWFtIHRoZSBmaW5pc2hlZCBzbG90IHRvIHRoZQorICAgIC8vIHJwY21lbSAodW5j
+            YWNoZWQpIGRlc3RpbmF0aW9uIHdpdGggb25lIHNlcXVlbnRpYWwgbWVtY3B5LgorICAgIC8vCisgICAgLy8gVGhlIHJlcGFjayBr
+            ZXJuZWxzIHdyaXRlIHRoZSB0aWxlZCBsYXlvdXQgd2l0aCBtYW55IDQtYnl0ZSBzY2F0dGVyZWQgc3RvcmVzICg0IHBsYW5lcwor
+            ICAgIC8vIHBlciA1MTItYnl0ZSB0aWxlLCBpbnRlcmxlYXZlZCBwZXIgcm93KS4gSXNzdWVkIHN0cmFpZ2h0IGludG8gdW5jYWNo
+            ZWQgcnBjbWVtLCBlYWNoCisgICAgLy8gcGFydGlhbC1saW5lIHN0b3JlIGNvc3RzIGEgZnVsbCBtZW1vcnkgdHJhbnNhY3Rpb246
+            IG1lYXN1cmVkIH44MiBtcy90b2tlbiBvZiBkZWNvZGUKKyAgICAvLyB0aW1lIGZvciB+MTQzIE1pQiBvZiBleHBlcnQgc2xvdHMg
+            KH4wLjcgR0IvcyBlZmZlY3RpdmUpLiBQYWNraW5nIGludG8gY2FjaGVkIG1lbW9yeQorICAgIC8vIGFuZCBjb3B5aW5nIHRoZSBm
+            aW5pc2hlZCBzbG90IHNlcXVlbnRpYWxseSB0dXJucyB0aGF0IGludG8gZnVsbC13aWR0aCBzdHJlYW1pbmcKKyAgICAvLyBzdG9y
+            ZXMgYW5kIHJlbW92ZXMgdGhlIGJvdHRsZW5lY2suCisgICAgc3RhdGljIHRocmVhZF9sb2NhbCBzdGQ6OnZlY3Rvcjx1aW50OF90
+            PiBwYWNrZWQ7CisgICAgaWYgKHBhY2tlZC5zaXplKCkgPCBzdHJpZGUpIHsKKyAgICAgICAgcGFja2VkLnJlc2l6ZShzdHJpZGUp
+            OworICAgIH0KICAgICBnZ21sX3RlbnNvciB0bXA7CiAgICAgbWVtc2V0KCZ0bXAsIDAsIHNpemVvZih0bXApKTsKICAgICB0bXAu
+            dHlwZSAgPSB0eXBlOwpAQCAtMjcyOSw5ICsyNzYwLDEwIEBACiAgICAgdG1wLm5iWzFdID0gZ2dtbF9yb3dfc2l6ZSh0eXBlLCBu
+            ZTApOwogICAgIHRtcC5uYlsyXSA9IHRtcC5uYlsxXSAqIG5lMTsKICAgICB0bXAubmJbM10gPSB0bXAubmJbMl07Ci0gICAgdG1w
+            LmRhdGEgID0gZHN0OworICAgIHRtcC5kYXRhICA9IHBhY2tlZC5kYXRhKCk7CiAgICAgdG1wLm9wICAgID0gR0dNTF9PUF9OT05F
+            OwogICAgIGh0cF9yZXBhY2tfdGVuc29yX3RpbGVkX3NpbmdsZSgmdG1wLCBzcmMsIGdnbWxfbmJ5dGVzKCZ0bXApKTsKKyAgICBt
+            ZW1jcHkoZHN0LCBwYWNrZWQuZGF0YSgpLCBzdHJpZGUpOwogfQogCiBzdGF0aWMgdm9pZCBnZ21sX2hleGFnb25fZ3JhcGhfcmVw
+            YWNrKGNvbnN0IGdnbWxfY2dyYXBoICogZ3JhcGgsIGdnbWxfaGV4YWdvbl9zZXNzaW9uICogc2Vzcykgewo=
           B64_EOF
           tr -d '[:space:]' < /tmp/omni/b64.txt | base64 -d > /tmp/omni/omni-htp-les.patch
           echo "patch bytes: $(wc -c < /tmp/omni/omni-htp-les.patch)"
@@ -683,7 +713,7 @@ jobs:
             echo "::warning::patch does not apply cleanly, trying 3-way"
             git apply -3 -p1 /tmp/omni/omni-htp-les.patch
           fi
-          for m in ggml_backend_hexagon_slot_stride ggml_backend_hexagon_slot_prepare ggml_backend_hexagon_slot_pack ggml_backend_dev_buffer_type_alloc_only is_host_addressable gguf_set_alignment bind_slot_layout htp_repack_tensor_tiled_single storage_size allow_tiled_view; do
+          for m in ggml_backend_hexagon_slot_stride ggml_backend_hexagon_slot_prepare ggml_backend_hexagon_slot_pack ggml_backend_dev_buffer_type_alloc_only is_host_addressable gguf_set_alignment bind_slot_layout htp_repack_tensor_tiled_single storage_size allow_tiled_view slot_pack_stream; do
             if ! grep -rq "$m" src ggml; then
               echo "ERROR: missing marker: $m"
               exit 1
@@ -785,7 +815,7 @@ jobs:
             "run_id=$GITHUB_RUN_ID" \
             "run_url=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            "model_support=qwen35moe+LES2.0_slot_bank+htp_tiled_slot_pack+htp_mul_mat_id_slot_views" \
+            "model_support=qwen35moe+LES2.0_slot_bank+htp_tiled_slot_pack+htp_mul_mat_id_slot_views+slot_pack_stream" \
             > BUILD_INFO.txt
 
       - name: Upload artifact
