@@ -636,7 +636,7 @@ jobs:
 
               echo "=== Verify package ==="
               test -f pkg-snapdragon/llama.cpp/bin/llama-cli
-              test -f pkg-snapdragon/llama.cpp/bin/llama-server
+              test -f pkg-snapdragon/llama.cpp/bin/llama-omni-server
               test -f pkg-snapdragon/llama.cpp/lib/libggml-cpu.so
               test -f pkg-snapdragon/llama.cpp/lib/libggml-hexagon.so
               test -f pkg-snapdragon/llama.cpp/lib/libggml-htp-v81.so
