@@ -40,7 +40,7 @@ jobs:
           grep -q "GGML_BACKEND_API_VERSION 3" ggml/src/ggml-backend-impl.h
           echo "OMNI_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
-      - name: Apply omni HTP LES patch (slot tiled stride/pack + host-addressable buffers)
+      - name: Apply omni HTP LES patch (slot tiled stride/pack + host-addressable buffers + HTP MUL_MAT_ID on tiled slot views)
         run: |
           set -euo pipefail
           mkdir -p /tmp/omni
@@ -640,7 +640,40 @@ jobs:
             PSBnZ21sX211bF9tYXQoY3R4LCBrX2FsbCwgcSk7Ci0gICAgZ2dtbF9tdWxfbWF0X3NldF9wcmVjKGtxLCBHR01MX1BSRUNfRjMy
             KTsKKyAgICBnZ21sX3ByZWNfc2V0X2FjYyhrcSwgR0dNTF9QUkVDX0YzMik7CiAKICAgICAvLyBDYXVzYWwgbWFzazogZm9yIHBy
             ZWZpbGwgKG5fdG9rZW5zID4gMSkgdGhlIGNhbGxlciBzdXBwbGllcyBhbiBleHBsaWNpdAogICAgIC8vIG1hc2sgdGVuc29yIChs
-            ZWFmIGlucHV0cyBjcmVhdGVkIGludGVybmFsbHkgY2Fubm90IGJlIHJlbGlhYmx5IGxvY2F0ZWQgaW4K
+            ZWFmIGlucHV0cyBjcmVhdGVkIGludGVybmFsbHkgY2Fubm90IGJlIHJlbGlhYmx5IGxvY2F0ZWQgaW4KZGlmZiAtLWdpdCBhL2dn
+            bWwvc3JjL2dnbWwtaGV4YWdvbi9odHAta3BhcmFtcy5jcHAgYi9nZ21sL3NyYy9nZ21sLWhleGFnb24vaHRwLWtwYXJhbXMuY3Bw
+            Ci0tLSBhL2dnbWwvc3JjL2dnbWwtaGV4YWdvbi9odHAta3BhcmFtcy5jcHAKKysrIGIvZ2dtbC9zcmMvZ2dtbC1oZXhhZ29uL2h0
+            cC1rcGFyYW1zLmNwcApAQCAtMTI4Niw2ICsxMjg2LDExIEBACiApIHsKICAgICBjb25zdCBib29sIGlzX21hdG11bF9pZCA9IChk
+            c3QtPm9wID09IEdHTUxfT1BfTVVMX01BVF9JRCk7CiAKKyAgICAvLyBUaWxlZCBzbG90IHZpZXdzIChsbGFtYS1tb2Utc2xvdCBl
+            eHBlcnQgd2luZG93cyBpbnRvIGEgc2hhcmVkIHNsb3QgYmFuayk6IHRoZSB0aWxlZAorICAgIC8vIGxheW91dCBpcyBkZXJpdmVk
+            IGZyb20gbmVbMC4uMl0gYW5kIHRoZSBkYXRhIHBvaW50ZXIgb25seSAoc2VlIGluaXRfdGVuc29yX3NoYXBlKSwgc28KKyAgICAv
+            LyBhIHZpZXcgd2hvc2Ugdmlld19vZmZzIHNlbGVjdHMgYSBzbG90IHdpbmRvdyBpcyB2YWxpZCBvbmNlIGl0IGlzIHRhZ2dlZCBI
+            VFBfVEVOU09SX1RJTEVELgorICAgIGNvbnN0IGJvb2wgYWxsb3dfdGlsZWRfdmlldyA9IGdnbWxfaGV4YWdvbl90ZW5zb3JfaXNf
+            dGlsZWQoc3JjMCk7CisKICAgICBpZiAoZHN0LT50eXBlICE9IEdHTUxfVFlQRV9GMzIgJiYgZHN0LT50eXBlICE9IEdHTUxfVFlQ
+            RV9GMTYpIHsKICAgICAgICAgcmV0dXJuIGZhbHNlOwogICAgIH0KQEAgLTEzMTgsNyArMTMyMyw3IEBACiAgICAgICAgICAgICBj
+            YXNlIEdHTUxfVFlQRV9RNl9LOgogICAgICAgICAgICAgY2FzZSBHR01MX1RZUEVfUTNfSzoKICAgICAgICAgICAgIGNhc2UgR0dN
+            TF9UWVBFX1EyX0s6Ci0gICAgICAgICAgICAgICAgaWYgKCFnZ21sX2lzX2NvbnRpZ3VvdXMoc3JjMCkgfHwgZ2dtbF9pc19wZXJt
+            dXRlZChzcmMwKSB8fCBnZ21sX2lzX3ZpZXcoc3JjMCkpIHsKKyAgICAgICAgICAgICAgICBpZiAoIWdnbWxfaXNfY29udGlndW91
+            cyhzcmMwKSB8fCBnZ21sX2lzX3Blcm11dGVkKHNyYzApIHx8IChnZ21sX2lzX3ZpZXcoc3JjMCkgJiYgIWFsbG93X3RpbGVkX3Zp
+            ZXcpKSB7CiAgICAgICAgICAgICAgICAgICAgIHJldHVybiBmYWxzZTsKICAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgICAg
+            ICAgaWYgKHNyYzAtPm5lWzBdICUgZ2dtbF9ibGNrX3NpemUoc3JjMC0+dHlwZSkgIT0gMCkgewpAQCAtMTMyNyw3ICsxMzMyLDcg
+            QEAKICAgICAgICAgICAgICAgICByZXR1cm4gdHJ1ZTsKIAogICAgICAgICAgICAgY2FzZSBHR01MX1RZUEVfRjhfRTRNMzoKLSAg
+            ICAgICAgICAgICAgICBpZiAoIWdnbWxfaXNfY29udGlndW91cyhzcmMwKSB8fCBnZ21sX2lzX3Blcm11dGVkKHNyYzApIHx8IGdn
+            bWxfaXNfdmlldyhzcmMwKSkgeworICAgICAgICAgICAgICAgIGlmICghZ2dtbF9pc19jb250aWd1b3VzKHNyYzApIHx8IGdnbWxf
+            aXNfcGVybXV0ZWQoc3JjMCkgfHwgKGdnbWxfaXNfdmlldyhzcmMwKSAmJiAhYWxsb3dfdGlsZWRfdmlldykpIHsKICAgICAgICAg
+            ICAgICAgICAgICAgcmV0dXJuIGZhbHNlOwogICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgICAgICByZXR1cm4gc3JjMC0+
+            bmVbMF0gPj0gMzIgJiYgKHNyYzAtPm5lWzBdICUgMzIgPT0gMCkgJiYgc3JjMC0+bmVbM10gPT0gMTsKQEAgLTEzNzEsMTMgKzEz
+            NzYsMTMgQEAKICAgICAgICAgY2FzZSBHR01MX1RZUEVfUTZfSzoKICAgICAgICAgY2FzZSBHR01MX1RZUEVfUTNfSzoKICAgICAg
+            ICAgY2FzZSBHR01MX1RZUEVfUTJfSzoKLSAgICAgICAgICAgIGlmICghZ2dtbF9pc19jb250aWd1b3VzKHNyYzApIHx8IGdnbWxf
+            aXNfcGVybXV0ZWQoc3JjMCkgfHwgZ2dtbF9pc192aWV3KHNyYzApKSB7CisgICAgICAgICAgICBpZiAoIWdnbWxfaXNfY29udGln
+            dW91cyhzcmMwKSB8fCBnZ21sX2lzX3Blcm11dGVkKHNyYzApIHx8IChnZ21sX2lzX3ZpZXcoc3JjMCkgJiYgIWFsbG93X3RpbGVk
+            X3ZpZXcpKSB7CiAgICAgICAgICAgICAgICAgcmV0dXJuIGZhbHNlOwogICAgICAgICAgICAgfQogICAgICAgICAgICAgcmV0dXJu
+            IHNyYzAtPm5lWzBdICUgZ2dtbF9ibGNrX3NpemUoc3JjMC0+dHlwZSkgPT0gMDsKIAogICAgICAgICBjYXNlIEdHTUxfVFlQRV9G
+            OF9FNE0zOgotICAgICAgICAgICAgaWYgKCFnZ21sX2lzX2NvbnRpZ3VvdXMoc3JjMCkgfHwgZ2dtbF9pc19wZXJtdXRlZChzcmMw
+            KSB8fCBnZ21sX2lzX3ZpZXcoc3JjMCkpIHsKKyAgICAgICAgICAgIGlmICghZ2dtbF9pc19jb250aWd1b3VzKHNyYzApIHx8IGdn
+            bWxfaXNfcGVybXV0ZWQoc3JjMCkgfHwgKGdnbWxfaXNfdmlldyhzcmMwKSAmJiAhYWxsb3dfdGlsZWRfdmlldykpIHsKICAgICAg
+            ICAgICAgICAgICByZXR1cm4gZmFsc2U7CiAgICAgICAgICAgICB9CiAgICAgICAgICAgICByZXR1cm4gc3JjMC0+bmVbMF0gPj0g
+            MzIgJiYgKHNyYzAtPm5lWzBdICUgMzIgPT0gMCkgJiYgc3JjMC0+bmVbM10gPT0gMTsK
           B64_EOF
           tr -d '[:space:]' < /tmp/omni/b64.txt | base64 -d > /tmp/omni/omni-htp-les.patch
           echo "patch bytes: $(wc -c < /tmp/omni/omni-htp-les.patch)"
@@ -650,7 +683,7 @@ jobs:
             echo "::warning::patch does not apply cleanly, trying 3-way"
             git apply -3 -p1 /tmp/omni/omni-htp-les.patch
           fi
-          for m in ggml_backend_hexagon_slot_stride ggml_backend_hexagon_slot_prepare ggml_backend_hexagon_slot_pack ggml_backend_dev_buffer_type_alloc_only is_host_addressable gguf_set_alignment bind_slot_layout htp_repack_tensor_tiled_single storage_size; do
+          for m in ggml_backend_hexagon_slot_stride ggml_backend_hexagon_slot_prepare ggml_backend_hexagon_slot_pack ggml_backend_dev_buffer_type_alloc_only is_host_addressable gguf_set_alignment bind_slot_layout htp_repack_tensor_tiled_single storage_size allow_tiled_view; do
             if ! grep -rq "$m" src ggml; then
               echo "ERROR: missing marker: $m"
               exit 1
@@ -752,7 +785,7 @@ jobs:
             "run_id=$GITHUB_RUN_ID" \
             "run_url=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            "model_support=qwen35moe+LES2.0_slot_bank+htp_tiled_slot_pack" \
+            "model_support=qwen35moe+LES2.0_slot_bank+htp_tiled_slot_pack+htp_mul_mat_id_slot_views" \
             > BUILD_INFO.txt
 
       - name: Upload artifact
