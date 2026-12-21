@@ -901,7 +901,28 @@ jobs:
             ICB9CisgICAgICAgICAgICAgICAgICAgICAgICB9IGVsc2UgaWYgKHN0YXRlLnNsb3RfYWdlW2NhbmRpZGF0ZV0gPCBvbGRlc3Qp
             IHsKKyAgICAgICAgICAgICAgICAgICAgICAgICAgICBvbGRlc3QgPSBzdGF0ZS5zbG90X2FnZVtjYW5kaWRhdGVdOworICAgICAg
             ICAgICAgICAgICAgICAgICAgICAgIHNsb3QgPSBjYW5kaWRhdGU7CisgICAgICAgICAgICAgICAgICAgICAgICB9CiAgICAgICAg
-            ICAgICAgICAgICAgIH0KICAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgICAgICAgaWYgKHBhc3MgPT0gMCkgewo=
+            ICAgICAgICAgICAgIH0KICAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgICAgICAgaWYgKHBhc3MgPT0gMCkgewpkaWZmIC0t
+            Z2l0IGEvdG9vbHMvc2VydmVyL0NNYWtlTGlzdHMudHh0IGIvdG9vbHMvc2VydmVyL0NNYWtlTGlzdHMudHh0Ci0tLSBhL3Rvb2xz
+            L3NlcnZlci9DTWFrZUxpc3RzLnR4dAorKysgYi90b29scy9zZXJ2ZXIvQ01ha2VMaXN0cy50eHQKQEAgLTI5LDYgKzI5LDQxIEBA
+            CiB0YXJnZXRfaW5jbHVkZV9kaXJlY3Rvcmllcygke1RBUkdFVH0gUFJJVkFURSAke0NNQUtFX1NPVVJDRV9ESVJ9KQogdGFyZ2V0
+            X2xpbmtfbGlicmFyaWVzKCR7VEFSR0VUfSBQUklWQVRFIGxsYW1hLWNvbW1vbiBvbW5pIG10bWQgdm94Y3BtMl9ydW50aW1lICR7
+            Q01BS0VfVEhSRUFEX0xJQlNfSU5JVH0pCiAKKyMgbGVzOF9sbGFtYV9zZXJ2ZXI6IHJlc3RvcmUgc3RhbmRhcmQgb3BlbmFpLWNv
+            bXBhdGlibGUgbGxhbWEtc2VydmVyIHRhcmdldAorIyAodGhlIG9tbmkgZm9yayBkcm9wcGVkIHRoZXNlIHR3byB0YXJnZXRzIGlu
+            ICM4Mzsgc2VydmVyLmNwcCBoZXJlIGlzIHRoZQorIyAgbW9kdWxhciBkcml2ZXIgZnJvbSB1cHN0cmVhbSBjYjQ3MDkyYjAsIG1h
+            dGNoaW5nIHNlcnZlci1jb250ZXh0LmNwcCkKKworIyBsbGFtYS1zZXJ2ZXItaW1wbDogc2VydmVyIGxvZ2ljLCByZXVzYWJsZSBi
+            eSBhcHAKKworc2V0KFRBUkdFVCBsbGFtYS1zZXJ2ZXItaW1wbCkKKworYWRkX2xpYnJhcnkoJHtUQVJHRVR9CisgICAgc2VydmVy
+            LmNwcAorICAgIHNlcnZlci1odHRwLmNwcAorICAgIHNlcnZlci1odHRwLmgKKyAgICBzZXJ2ZXItbW9kZWxzLmNwcAorICAgIHNl
+            cnZlci1tb2RlbHMuaAorKQorc2V0X3RhcmdldF9wcm9wZXJ0aWVzKCR7VEFSR0VUfSBQUk9QRVJUSUVTIFdJTkRPV1NfRVhQT1JU
+            X0FMTF9TWU1CT0xTIE9OKQorCit0YXJnZXRfaW5jbHVkZV9kaXJlY3Rvcmllcygke1RBUkdFVH0gUFVCTElDICR7Q01BS0VfQ1VS
+            UkVOVF9TT1VSQ0VfRElSfSkKK3RhcmdldF9pbmNsdWRlX2RpcmVjdG9yaWVzKCR7VEFSR0VUfSBQUklWQVRFIC4uL210bWQgJHtD
+            TUFLRV9TT1VSQ0VfRElSfSkKK3RhcmdldF9saW5rX2xpYnJhcmllcygke1RBUkdFVH0gUFVCTElDIHNlcnZlci1jb250ZXh0IGxs
+            YW1hLXVpIGNwcC1odHRwbGliICR7Q01BS0VfVEhSRUFEX0xJQlNfSU5JVH0pCisKK2lmKExMQU1BX1RPT0xTX0lOU1RBTEwpCisg
+            ICAgaW5zdGFsbChUQVJHRVRTICR7VEFSR0VUfSBMSUJSQVJZKQorZW5kaWYoKQorCisjIGxsYW1hLXNlcnZlciBleGVjdXRhYmxl
+            CisKK3NldChUQVJHRVQgbGxhbWEtc2VydmVyKQorCithZGRfZXhlY3V0YWJsZSgke1RBUkdFVH0gbWFpbi5jcHApCitpbnN0YWxs
+            KFRBUkdFVFMgJHtUQVJHRVR9IFJVTlRJTUUpCisKK3RhcmdldF9saW5rX2xpYnJhcmllcygke1RBUkdFVH0gUFJJVkFURSBsbGFt
+            YS1zZXJ2ZXItaW1wbCkKK3RhcmdldF9jb21waWxlX2ZlYXR1cmVzKCR7VEFSR0VUfSBQUklWQVRFIGN4eF9zdGRfMTcpCisKICMg
+            bGxhbWEtb21uaS1zZXJ2ZXIgZXhlY3V0YWJsZSAoc3RhbmRhbG9uZSBvbW5pIEhUVFAgQVBJKQogCiBpZiAoTExBTUFfT1BFTlNT
+            TCkK
           B64_EOF
           tr -d '[:space:]' < /tmp/omni/b64.txt | base64 -d > /tmp/omni/omni-htp-les.patch
           echo "patch bytes: $(wc -c < /tmp/omni/omni-htp-les.patch)"
@@ -911,8 +932,65 @@ jobs:
             echo "::warning::patch does not apply cleanly, trying 3-way"
             git apply -3 -p1 /tmp/omni/omni-htp-les.patch
           fi
-          for m in ggml_backend_hexagon_slot_stride ggml_backend_hexagon_slot_prepare ggml_backend_hexagon_slot_pack ggml_backend_dev_buffer_type_alloc_only is_host_addressable gguf_set_alignment bind_slot_layout htp_repack_tensor_tiled_single storage_size allow_tiled_view slot_pack_stream slot_pack_pool les7_default_window24 les7_evict_lfu; do
-            if ! grep -rq "$m" src ggml; then
+          # les8: restore generic OpenAI-compatible llama-server driver from upstream cb47092b0
+          cat > /tmp/omni/server.cpp.gz.b64 <<'SRV_EOF'
+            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
+          SRV_EOF
+          tr -d '[:space:]' < /tmp/omni/server.cpp.gz.b64 | base64 -d | gunzip > tools/server/server.cpp
+          for m in ggml_backend_hexagon_slot_stride ggml_backend_hexagon_slot_prepare ggml_backend_hexagon_slot_pack ggml_backend_dev_buffer_type_alloc_only is_host_addressable gguf_set_alignment bind_slot_layout htp_repack_tensor_tiled_single storage_size allow_tiled_view slot_pack_stream slot_pack_pool les7_default_window24 les7_evict_lfu les8_llama_server; do
+            if ! grep -rq "$m" src ggml tools; then
               echo "ERROR: missing marker: $m"
               exit 1
             fi
@@ -969,6 +1047,7 @@ jobs:
               echo "=== Verify package ==="
               test -f pkg-snapdragon/llama.cpp/bin/llama-cli
               test -f pkg-snapdragon/llama.cpp/bin/llama-omni-server
+              test -f pkg-snapdragon/llama.cpp/bin/llama-server
               test -f pkg-snapdragon/llama.cpp/lib/libggml-cpu.so
               test -f pkg-snapdragon/llama.cpp/lib/libggml-hexagon.so
               test -f pkg-snapdragon/llama.cpp/lib/libggml-htp-v81.so
@@ -1013,7 +1092,7 @@ jobs:
             "run_id=$GITHUB_RUN_ID" \
             "run_url=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            "model_support=qwen35moe+LES2.0_slot_bank+htp_tiled_slot_pack+htp_mul_mat_id_slot_views+slot_pack_stream+slot_pack_pool+decode_window24_default+evict_lfu_opt" \
+            "model_support=qwen35moe+LES2.0_slot_bank+htp_tiled_slot_pack+htp_mul_mat_id_slot_views+slot_pack_stream+slot_pack_pool+decode_window24_default+evict_lfu_opt+llama_server_restored" \
             > BUILD_INFO.txt
 
       - name: Upload artifact
