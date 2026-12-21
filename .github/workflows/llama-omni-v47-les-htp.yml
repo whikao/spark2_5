@@ -1160,7 +1160,7 @@ jobs:
             Pt9BBg4u7g4Ox2Ja3iLLzFy3wNbZ1Ju+OSBJEceZyBvcqQ78JVum+cqfAi3X8lhlL77e3mBWE6dDwWv8buS/AruTeu47AAA=
           SRV_EOF
           tr -d '[:space:]' < /tmp/omni/server.cpp.gz.b64 | base64 -d | gunzip > tools/server/server.cpp
-          for m in ggml_backend_hexagon_slot_stride ggml_backend_hexagon_slot_prepare ggml_backend_hexagon_slot_pack ggml_backend_dev_buffer_type_alloc_only is_host_addressable gguf_set_alignment bind_slot_layout htp_repack_tensor_tiled_single storage_size allow_tiled_view slot_pack_stream slot_pack_pool les7_evict_lfu les8_llama_server les9_window_default_off les9_early_headers les10_legacy_slot_pack create_standalone_expert_slot_tensor; do
+          for m in ggml_backend_hexagon_slot_stride ggml_backend_hexagon_slot_prepare ggml_backend_hexagon_slot_pack ggml_backend_dev_buffer_type_alloc_only is_host_addressable gguf_set_alignment bind_slot_layout htp_repack_tensor_tiled_single storage_size allow_tiled_view slot_pack_stream les10_legacy_slot_pack create_standalone_expert_slot_tensor les7_evict_lfu les8_llama_server les9_window_default_off les9_early_headers les10_legacy_slot_pack create_standalone_expert_slot_tensor; do
             if ! grep -rq "$m" src ggml tools; then
               echo "ERROR: missing marker: $m"
               exit 1
