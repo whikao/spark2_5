@@ -1,0 +1,172 @@
+name: Build BigMoeOnEdge Android Hexagon v81 + CPU SVE2/SME2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: bmoe-android-arm64-hexagon-v81-sme2.tar.gz
+  RELEASE_TAG: bmoe-android-hexagon-v81-sme2-latest
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout BigMoeOnEdge (with llama.cpp submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: Helldez/BigMoeOnEdge
+          ref: main
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Record upstream revision
+        run: |
+          echo "BMOE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "LLAMA_SHA=$(git -C third_party/llama.cpp rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Patch CPU strongest variant (ARMv9.2 SVE2+SME2) and enable KleidiAI SME kernels
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path("third_party/llama.cpp")
+
+          p = root / "ggml/src/CMakeLists.txt"
+          s = p.read_text()
+          old = "            ggml_add_cpu_backend_variant(android_armv9.2_2    DOTPROD MATMUL_INT8 FP16_VECTOR_ARITHMETIC SVE SVE2 SME)\n"
+          new = old + "            ggml_add_cpu_backend_variant(android_armv9.2_3    DOTPROD MATMUL_INT8 FP16_VECTOR_ARITHMETIC SVE SVE2 SME SME2)\n"
+          assert old in s, "android_armv9.2_2 variant marker not found"
+          p.write_text(s.replace(old, new, 1))
+
+          p = root / "ggml/src/ggml-cpu/CMakeLists.txt"
+          s = p.read_text()
+          old = "\n".join([
+              "                    if (GGML_INTERNAL_SME)",
+              '                        set(ARM_MCPU "armv9.2-a")',
+              '                        set(ARCH_TAGS "${ARCH_TAGS}+sme")',
+              "                        list(APPEND ARCH_DEFINITIONS GGML_USE_SME)",
+              "                    endif()",
+          ]) + "\n"
+          new = old + "\n".join([
+              "                    if (GGML_INTERNAL_SME2)",
+              '                        set(ARM_MCPU "armv9.2-a")',
+              '                        set(ARCH_TAGS "${ARCH_TAGS}+sme2")',
+              "                        list(APPEND ARCH_DEFINITIONS GGML_USE_SME2)",
+              "                    endif()",
+          ]) + "\n"
+          assert old in s, "GGML_INTERNAL_SME block not found"
+          s = s.replace(old, new, 1)
+          old = "foreach(feature DOTPROD SVE MATMUL_INT8 FMA FP16_VECTOR_ARITHMETIC SME)"
+          new = "foreach(feature DOTPROD SVE MATMUL_INT8 FMA FP16_VECTOR_ARITHMETIC SME SME2)"
+          assert old in s, "feature probe marker not found"
+          p.write_text(s.replace(old, new, 1))
+
+          p = root / "ggml/src/ggml-cpu/arch/arm/cpu-feats.cpp"
+          s = p.read_text()
+          old = "\n".join([
+              "#ifdef GGML_USE_SME",
+              "    if (!af.has_sme) { return 0; }",
+              "    score += 1<<6;",
+              "#endif",
+          ]) + "\n"
+          new = old + "\n".join([
+              "#ifdef GGML_USE_SME2",
+              "    if (!af.has_sme2) { return 0; }",
+              "    score += 1<<7;",
+              "#endif",
+          ]) + "\n"
+          assert old in s, "SME score block not found"
+          p.write_text(s.replace(old, new, 1))
+
+          p = Path("scripts/build-hexagon-android.sh")
+          s = p.read_text()
+          old = "  -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_LLAMAFILE=OFF \\\n"
+          new = "  -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_LLAMAFILE=OFF \\\n  -DGGML_CPU_ALL_VARIANTS=ON -DGGML_CPU_KLEIDIAI=ON \\\n"
+          assert old in s, "build script cmake flags marker not found"
+          p.write_text(s.replace(old, new, 1))
+          print("patched llama.cpp + build script")
+          PY
+
+          git -C third_party/llama.cpp diff --stat
+          grep -n "android_armv9.2_3\|GGML_INTERNAL_SME2\|GGML_CPU_KLEIDIAI" third_party/llama.cpp/ggml/src/CMakeLists.txt third_party/llama.cpp/ggml/src/ggml-cpu/CMakeLists.txt scripts/build-hexagon-android.sh
+
+      - name: Resolve Snapdragon toolchain image
+        id: image
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q python3-yaml; }
+          echo "image=$(python3 scripts/llama-targets.py snapdragon-image)" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android arm64 engine (Hexagon v81 + Vulkan + OpenCL + CPU variants)
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker pull -q "$IMAGE"
+          echo "Toolchain image: $(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+          docker run --rm \
+            -e OUT=/workspace/build-android \
+            -e HTP_ARCHS=v81 \
+            -v "$PWD:/workspace" \
+            "$IMAGE" bash /workspace/scripts/build-hexagon-android.sh
+
+      - name: Package Termux layout
+        run: |
+          set -euo pipefail
+          PKG="bmoe-android-arm64-hexagon-v81-sme2"
+          rm -rf dist "$PACKAGE_FILE" SHA256SUMS
+          mkdir -p "dist/$PKG/bin"
+          cp -a build-android/bin/bmoe-cli build-android/bin/bmoe-server "dist/$PKG/bin/"
+          cp -a build-android/bin/*.so* "dist/$PKG/bin/"
+          test -f build-android/libc++_shared.so
+          cp -a build-android/libc++_shared.so "dist/$PKG/bin/"
+          cp -a "$(find build-android -name 'libggml-htp-v81.so' -print -quit)" "dist/$PKG/bin/"
+          test -f "dist/$PKG/bin/libggml-htp-v81.so"
+          for f in build-android/bin/LICENSE-*.txt; do [ -f "$f" ] && cp -a "$f" "dist/$PKG/bin/"; done
+          mkdir -p "dist/$PKG/bin/catalog" "dist/$PKG/bin/skills"
+          cp -a catalog/*.json "dist/$PKG/bin/catalog/" 2>/dev/null || true
+          cp -a skills/. "dist/$PKG/bin/skills/" 2>/dev/null || true
+          echo "--- CPU modules ---"
+          ls -lh "dist/$PKG/bin"/libggml-cpu-*.so
+          test -f "dist/$PKG/bin/libggml-cpu-android_armv9.2_3.so"
+          cat > "dist/$PKG/README-build.txt" <<EOF
+          BigMoeOnEdge Android arm64 build
+          Upstream BigMoeOnEdge: $BMOE_SHA
+          Upstream llama.cpp:    $LLAMA_SHA
+          Hexagon skel: v81 (libggml-htp-v81.so)
+          CPU variants: all Android variants, strongest android_armv9.2_3 = SVE2 + SME + SME2
+          KleidiAI: enabled (SME/SME2 kernels when CPU reports HWCAP2_SME2)
+          Backends: Hexagon v81 + Vulkan + OpenCL + CPU
+          Launch:
+            cd <extracted>/bmoe-android-arm64-hexagon-v81-sme2
+            LD_LIBRARY_PATH="\$PWD/bin:/vendor/lib64:/vendor/lib" ./bin/bmoe-cli --help
+          EOF
+          tar -czf "$PACKAGE_FILE" -C dist "$PKG"
+          sha256sum "$PACKAGE_FILE" > SHA256SUMS
+          ls -lh "$PACKAGE_FILE" SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bmoe-android-arm64-hexagon-v81-sme2
+          path: |
+            bmoe-android-arm64-hexagon-v81-sme2.tar.gz
+            SHA256SUMS
+          retention-days: 14
+
+      - name: Publish rolling Termux release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "BigMoeOnEdge Android Hexagon v81 + CPU SVE2/SME2 (rolling)" --prerelease
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "BigMoeOnEdge Android Hexagon v81 + CPU SVE2/SME2 (rolling)" --notes "Rolling build: $BMOE_SHA / llama.cpp $LLAMA_SHA"
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "$PACKAGE_FILE" SHA256SUMS
+          echo "Download: https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$PACKAGE_FILE"
