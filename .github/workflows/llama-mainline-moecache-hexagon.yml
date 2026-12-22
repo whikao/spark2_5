@@ -37,6 +37,13 @@ jobs:
           grep -q "ggml_backend_hexagon_buffer_set_tensor" ggml/src/ggml-hexagon/ggml-hexagon.cpp || { echo "ERROR: hexagon set_tensor missing"; exit 1; }
           echo "markers OK"
 
+      - name: Patch MoE cache to split bank buffers above 504 MiB (Hexagon workaround)
+        run: |
+          set -euo pipefail
+          python3 scripts/patch_moe_cache_split.py
+          grep -q "max_group_budget" src/llama-moe-cache.cpp
+          echo "patch OK"
+
       - name: Build Android CPU + Hexagon only
         run: |
           docker run --rm \
