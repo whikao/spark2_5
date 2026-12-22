@@ -54,6 +54,22 @@ jobs:
           grep -q "own_banks" src/llama-moe-cache.cpp
           echo "group buffer patch OK"
 
+      - name: Tighten MoE cache group budget to 256 MiB (test per-group threshold)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY2'
+from pathlib import Path
+p = Path("src/llama-moe-cache.cpp")
+s = p.read_text()
+old = "const size_t max_group_budget = (size_t) 504 * 1024 * 1024;"
+new = "const size_t max_group_budget = (size_t) 256 * 1024 * 1024;"
+assert s.count(old) == 1, s.count(old)
+p.write_text(s.replace(old, new))
+print("256 MiB group budget OK")
+PY2
+          grep -q "max_group_budget = (size_t) 256" src/llama-moe-cache.cpp
+          echo "256 MiB budget step OK"
+
       - name: Build Android CPU + Hexagon only
         run: |
           docker run --rm \
