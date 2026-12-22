@@ -1,0 +1,138 @@
+name: Build llama.cpp mainline + llama-moe-cache on Android Hexagon v81
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: llama.cpp-android-arm64-hexagon-mainline-moe-cache.tar.gz
+  RELEASE_TAG: llama-mainline-moe-cache-hexagon-v81-latest
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout llama.cpp mainline (with llama-moe-cache + qwen4exp + Hexagon backend)
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 2cde9986583de78ac04b06b8652ccba31bc1b0eb
+          fetch-depth: 1
+
+      - name: Verify markers
+        run: |
+          set -euo pipefail
+          echo "LLAMA_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          for f in src/llama-moe-cache.cpp src/llama-moe-cache.h src/models/qwen4exp.cpp \
+                   ggml/src/ggml-hexagon/htp-repack.cpp docs/backend/snapdragon/CMakeUserPresets.json; do
+            test -f "$f" || { echo "ERROR: missing $f"; exit 1; }
+            echo "OK $f"
+          done
+          grep -q "moe-cache-mib" common/arg.cpp || { echo "ERROR: --moe-cache-mib missing"; exit 1; }
+          grep -q "ggml_hexagon_tensor_can_tile" ggml/src/ggml-hexagon/ggml-hexagon.cpp || { echo "ERROR: tiled weight support missing"; exit 1; }
+          grep -q "ggml_backend_hexagon_buffer_set_tensor" ggml/src/ggml-hexagon/ggml-hexagon.cpp || { echo "ERROR: hexagon set_tensor missing"; exit 1; }
+          echo "markers OK"
+
+      - name: Build Android CPU + Hexagon only
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+              set -euo pipefail
+              cd /workspace
+
+              echo "=== Toolchain environment ==="
+              echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+              echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+              echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+
+              cp docs/backend/snapdragon/CMakeUserPresets.json .
+              rm -rf build-snapdragon pkg-snapdragon
+
+              echo "=== Configure: CPU + Hexagon only ==="
+              cmake --preset arm64-android-snapdragon-release \
+                -B build-snapdragon \
+                -DBUILD_SHARED_LIBS=ON \
+                -DGGML_HEXAGON=ON \
+                -DGGML_OPENCL=OFF \
+                -DGGML_VULKAN=OFF \
+                -DGGML_OPENMP=OFF \
+                -DGGML_LLAMAFILE=OFF \
+                -DGGML_CPU_REPACK=ON \
+                -DLLAMA_BUILD_TESTS=OFF \
+                -DLLAMA_BUILD_EXAMPLES=ON \
+                -DLLAMA_BUILD_SERVER=ON \
+                -DLLAMA_BUILD_APP=OFF
+
+              echo "=== Verify configured backends ==="
+              grep -E "^(GGML_HEXAGON|GGML_OPENCL|GGML_VULKAN|GGML_CPU_REPACK):" build-snapdragon/CMakeCache.txt || true
+              grep -q "^GGML_HEXAGON:BOOL=ON$" build-snapdragon/CMakeCache.txt
+
+              echo "=== Build ==="
+              cmake --build build-snapdragon --parallel 2
+
+              echo "=== Install ==="
+              cmake --install build-snapdragon \
+                --prefix pkg-snapdragon/llama.cpp
+
+              echo "=== Verify package ==="
+              test -f pkg-snapdragon/llama.cpp/bin/llama-cli
+              test -f pkg-snapdragon/llama.cpp/bin/llama-server
+              test -f pkg-snapdragon/llama.cpp/lib/libggml-hexagon.so
+              test -f pkg-snapdragon/llama.cpp/lib/libggml-htp-v81.so
+              ls -lh pkg-snapdragon/llama.cpp/bin/llama-cli pkg-snapdragon/llama.cpp/lib/libggml-hexagon.so pkg-snapdragon/llama.cpp/lib/libggml-htp-v81.so
+              readelf -d pkg-snapdragon/llama.cpp/bin/llama-cli | grep NEEDED || true
+            '
+
+      - name: Package Termux layout
+        run: |
+          set -euo pipefail
+          cd pkg-snapdragon
+          mkdir -p llama.cpp/scripts
+          printf "%s\n" \
+            "#!/data/data/com.termux/files/usr/bin/bash" \
+            "set -e" \
+            "BASE=\"\$(cd \"\$(dirname \"\$0\")/..\" && pwd)\"" \
+            "export LD_LIBRARY_PATH=\"\$BASE/lib:/vendor/lib64:/vendor/lib:\${LD_LIBRARY_PATH:-}\"" \
+            "export ADSP_LIBRARY_PATH=\"\$BASE/lib:\${ADSP_LIBRARY_PATH:-}\"" \
+            "export GGML_HEXAGON_ARCH=\"\${GGML_HEXAGON_ARCH:-81}\"" \
+            "cd \"\$BASE/lib\"" \
+            "exec \"\$BASE/bin/llama-cli\" \"\$@\"" \
+            > llama.cpp/scripts/run-termux.sh
+          chmod +x llama.cpp/scripts/run-termux.sh
+          cat > llama.cpp/README-build.txt <<EOF
+          llama.cpp mainline Android Hexagon v81 build with llama-moe-cache
+          Upstream llama.cpp: $LLAMA_SHA
+          Features: llama-moe-cache (--moe-cache-mib / --moe-cache-fit / -cmoe), qwen4exp support, Hexagon backend with runtime tiled repack
+          Launch:
+            cd <extracted>/llama.cpp
+            export LD_LIBRARY_PATH="\$PWD/lib:/vendor/lib64:/vendor/lib"
+            export ADSP_LIBRARY_PATH="\$PWD/lib"
+            export GGML_HEXAGON_ARCH=81
+            ./bin/llama-server -m <standard-moe.gguf> -ngl 99 -dev HTP0 ...
+          EOF
+          tar -czf "../$PACKAGE_FILE" llama.cpp
+          cd ..
+          sha256sum "$PACKAGE_FILE" > SHA256SUMS
+          ls -lh "$PACKAGE_FILE" SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "llama.cpp mainline + llama-moe-cache, Android Hexagon v81 (rolling)" --prerelease
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "llama.cpp mainline + llama-moe-cache, Android Hexagon v81 (rolling)" --notes "Rolling build of ggml-org/llama.cpp $LLAMA_SHA with llama-moe-cache and Hexagon v81"
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "$PACKAGE_FILE" SHA256SUMS
+          echo "Download: https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$PACKAGE_FILE"
