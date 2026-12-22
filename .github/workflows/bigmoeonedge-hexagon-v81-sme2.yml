@@ -95,6 +95,141 @@ jobs:
           git -C third_party/llama.cpp diff --stat
           grep -n "android_armv9.2_3\|GGML_INTERNAL_SME2\|GGML_CPU_KLEIDIAI" third_party/llama.cpp/ggml/src/CMakeLists.txt third_party/llama.cpp/ggml/src/ggml-cpu/CMakeLists.txt scripts/build-hexagon-android.sh
 
+      - name: Patch out DT_NEEDED libandroid.so (lazy AHardwareBuffer + libc sdk lookup)
+        run: |
+          set -euo pipefail
+          python3 - <<'PYPATCH'
+          from pathlib import Path
+
+          root = Path(".")
+
+          p = root / "core/CMakeLists.txt"
+          s = p.read_text()
+          old = "        target_link_libraries(bmoe_core PUBLIC android)\n"
+          new = "        target_link_libraries(bmoe_core PUBLIC dl)\n"
+          assert old in s, "bmoe_core android link marker not found"
+          p.write_text(s.replace(old, new, 1))
+
+          p = root / "core/src/io/pio_internal.h"
+          s = p.read_text()
+          old = "#include <android/hardware_buffer.h> // reclaim-exempt allocation; see pinned_alloc\n"
+          new = old + "#include <dlfcn.h>                  // lazy AHardwareBuffer_* resolution; avoids DT_NEEDED libandroid.so\n#include <sys/system_properties.h>    // ro.build.version.sdk without libandroid android_get_device_api_level\n"
+          assert old in s, "pio_internal Android include marker not found"
+          p.write_text(s.replace(old, new, 1))
+
+          p = root / "core/src/io/pio_lock.cpp"
+          s = p.read_text()
+          start = s.index("#if defined(__ANDROID__)\n")
+          marker = "} // namespace\n\n// A dma-buf"
+          end = s.index(marker, start) + len("} // namespace\n")
+          new_block = """#if defined(__ANDROID__)
+
+          namespace {
+          using ahwb_allocate_fn = int (*)(const AHardwareBuffer_Desc *, AHardwareBuffer **);
+          using ahwb_lock_fn = int (*)(AHardwareBuffer *, uint64_t, int32_t, const AHardwareBuffer_Desc *, void **);
+          using ahwb_unlock_fn = int (*)(AHardwareBuffer *, int32_t *);
+          using ahwb_release_fn = void (*)(AHardwareBuffer *);
+
+          struct Ahwb {
+              bool (*alloc)(size_t, PinnedAlloc *);
+              void (*release)(PinnedAlloc *);
+          };
+
+          ahwb_allocate_fn g_ahwb_allocate = nullptr;
+          ahwb_lock_fn g_ahwb_lock = nullptr;
+          ahwb_unlock_fn g_ahwb_unlock = nullptr;
+          ahwb_release_fn g_ahwb_release = nullptr;
+
+          template <typename T>
+          bool load_ahwb_symbol(void * handle, const char * name, T & out) {
+              void * p = dlsym(handle, name);
+              if (!p) return false;
+              out = reinterpret_cast<T>(p);
+              return true;
+          }
+
+          bool ahwb_alloc(size_t sz, PinnedAlloc * out) {
+              if (!g_ahwb_allocate || !g_ahwb_lock || !g_ahwb_release) return false;
+              AHardwareBuffer_Desc d{};
+              d.width = (uint32_t) sz;
+              d.height = 1;
+              d.layers = 1;
+              d.format = AHARDWAREBUFFER_FORMAT_BLOB;
+              d.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+
+              AHardwareBuffer * buf = nullptr;
+              if (g_ahwb_allocate(&d, &buf) != 0 || !buf) return false;
+              void * p = nullptr;
+              if (g_ahwb_lock(buf, d.usage, -1, nullptr, &p) != 0 || !p) {
+                  g_ahwb_release(buf);
+                  return false;
+              }
+              out->base = p;
+              out->handle = buf;
+              out->size = sz;
+              return true;
+          }
+
+          void ahwb_release(PinnedAlloc * a) {
+              AHardwareBuffer * buf = (AHardwareBuffer *) a->handle;
+              if (g_ahwb_unlock) g_ahwb_unlock(buf, nullptr);
+              if (g_ahwb_release) g_ahwb_release(buf);
+          }
+
+          // Resolve AHardwareBuffer_* at run time instead of declaring DT_NEEDED libandroid.so.
+          // Some ROMs' libandroid.so pulls libandroid_runtime.so, which references symbols only
+          // present in a matching system build; lazy resolution keeps bmoe-cli starting and falls
+          // back to ordinary allocation when the pinned store is unavailable.
+          const Ahwb * ahwb() {
+              static const Ahwb * resolved = [] () -> const Ahwb * {
+                  void * h = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
+                  if (!h) h = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+                  if (!h) return nullptr;
+                  if (!load_ahwb_symbol(h, "AHardwareBuffer_allocate", g_ahwb_allocate) ||
+                      !load_ahwb_symbol(h, "AHardwareBuffer_lock", g_ahwb_lock) ||
+                      !load_ahwb_symbol(h, "AHardwareBuffer_unlock", g_ahwb_unlock) ||
+                      !load_ahwb_symbol(h, "AHardwareBuffer_release", g_ahwb_release)) {
+                      dlclose(h);
+                      return nullptr;
+                  }
+                  static const Ahwb calls{ahwb_alloc, ahwb_release};
+                  return &calls;
+              }();
+              return resolved;
+          }
+          } // namespace
+          """
+          s = s[:start] + new_block + s[end:]
+          p.write_text(s)
+
+          p = root / "core/src/io/pio_file.cpp"
+          s = p.read_text()
+          old = "    if (android_get_device_api_level() < 30) return 0;\n"
+          new = "    if (bmoe_android_sdk() < 30) return 0;\n"
+          assert old in s, "android_get_device_api_level marker not found"
+          s = s.replace(old, new, 1)
+          marker = "// What the kernel states as this file's direct-I/O alignment, or 0 where it cannot be asked. Issued\n"
+          helper = """#if defined(__ANDROID__)
+          int bmoe_android_sdk() {
+              static const int sdk = [] {
+                  char buf[32] = {0};
+                  if (__system_property_get("ro.build.version.sdk", buf) <= 0) return 0;
+                  return (int) std::strtol(buf, nullptr, 10);
+              }();
+              return sdk;
+          }
+          #endif
+
+          """
+          assert marker in s, "pio_file statx marker not found"
+          s = s.replace(marker, helper + marker, 1)
+          p.write_text(s)
+          print("patched core for libandroid-free startup")
+          PYPATCH
+
+          git diff --stat
+          grep -n "PUBLIC dl\|load_ahwb_symbol\|bmoe_android_sdk" core/CMakeLists.txt core/src/io/pio_lock.cpp core/src/io/pio_file.cpp | head -20
+
       - name: Resolve Snapdragon toolchain image
         id: image
         run: |
