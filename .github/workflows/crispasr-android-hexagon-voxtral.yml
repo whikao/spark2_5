@@ -69,6 +69,36 @@ jobs:
           ! grep -q 'i += HEX_L2_LINE_SIZE' ggml/src/ggml-hexagon/htp/hex-utils.h
           echo "dcache patch applied on ggml $(git -C ggml rev-parse --short HEAD)"
 
+      - name: Apply voxtral encoder FA-F16 edit (inline, no patch file)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          p='src/core/attention.h'
+          s=open(p).read()
+          a1="    bool permute_cont = true;\n};\n"
+          b1="    bool permute_cont = true;\n    // Cast K/V to F16 before flash_attn_ext: HTP flash-attn accepts only\n    // F16/Q8_0 K/V; F32 K/V makes every layer fall back to the CPU.\n    bool kv_f16 = false;\n};\n"
+          a2="    if (p.permute_cont) {\n        Q = ggml_cont(ctx, Q);\n        K = ggml_cont(ctx, K);\n        V = ggml_cont(ctx, V);\n    }\n\n    // Flash attention (bidirectional if mask==nullptr, causal/SWA otherwise).\n"
+          b2="    if (p.permute_cont) {\n        Q = ggml_cont(ctx, Q);\n        K = ggml_cont(ctx, K);\n        V = ggml_cont(ctx, V);\n    }\n    if (p.kv_f16) {\n        K = ggml_cast(ctx, K, GGML_TYPE_F16);\n        V = ggml_cast(ctx, V, GGML_TYPE_F16);\n    }\n\n    // Flash attention (bidirectional if mask==nullptr, causal/SWA otherwise).\n"
+          P=[(a1,b1),(a2,b2)]
+          for i,(a,b) in enumerate(P):
+              n=s.count(a)
+              if n!=1: sys.exit('attention.h anchor %d matched %d'%(i,n))
+              s=s.replace(a,b,1)
+          open(p,'w').write(s)
+          p='src/voxtral.cpp'
+          s=open(p).read()
+          a="        eap.rope_theta = 0.0f;\n        ggml_tensor* attn = core_attn::encoder_self_attn(ctx0, x, b.attn_q_w, b.attn_q_b, b.attn_k_w,\n"
+          b="        eap.rope_theta = 0.0f;\n        static const bool enc_fa_f16 = [] {\n            const char* e = std::getenv(\"CRISPASR_VOXTRAL_ENC_FA_F16\");\n            return !(e && e[0] == '0');\n        }();\n        eap.kv_f16 = enc_fa_f16;\n        ggml_tensor* attn = core_attn::encoder_self_attn(ctx0, x, b.attn_q_w, b.attn_q_b, b.attn_k_w,\n"
+          n=s.count(a)
+          if n!=1: sys.exit('voxtral.cpp anchor matched %d'%n)
+          open(p,'w').write(s.replace(a,b,1))
+          print('voxtral encoder FA-F16 inline edits: %d'%len(P))
+          PY
+          grep -q 'CRISPASR_VOXTRAL_ENC_FA_F16' src/voxtral.cpp
+          grep -q 'bool kv_f16 = false;' src/core/attention.h
+          git diff --stat
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
