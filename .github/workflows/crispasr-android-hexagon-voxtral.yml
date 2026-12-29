@@ -99,6 +99,29 @@ jobs:
           grep -q 'bool kv_f16 = false;' src/core/attention.h
           git diff --stat
 
+      - name: Apply hexagon MUL_MAT_ADD row gate (inline, diagnostic)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          p='ggml/src/ggml-hexagon/htp-fusion.cpp'
+          s=open(p).read()
+          a0="#include <algorithm>\n#include <cstring>\n"
+          b0="#include <algorithm>\n#include <cstdlib>\n#include <cstring>\n"
+          a1="    const ggml_tensor * dst  = cur.node;\n    if (!ggml_are_same_shape(prev.node, dst)) return false;\n"
+          b1="    const ggml_tensor * dst  = cur.node;\n    if (!ggml_are_same_shape(prev.node, dst)) return false;\n    // Diagnostic gate: GGML_HEXAGON_MM_ADD_ROWS=1 -> fuse only multi-row\n    // activations (encoder/prefill), =2 -> only single-row decode, unset -> all.\n    {\n        const char * rows_env = getenv(\"GGML_HEXAGON_MM_ADD_ROWS\");\n        if (rows_env && rows_env[0]) {\n            const long nrows = (long) src1->ne[1] * src1->ne[2] * src1->ne[3];\n            const int mode = atoi(rows_env);\n            if ((mode == 1 && nrows <= 1) || (mode == 2 && nrows > 1)) return false;\n        }\n    }\n"
+          P=[(a0,b0),(a1,b1)]
+          for i,(a,b) in enumerate(P):
+              n=s.count(a)
+              if n!=1: sys.exit('htp-fusion anchor %d matched %d'%(i,n))
+              s=s.replace(a,b,1)
+          open(p,'w').write(s)
+          print('htp-fusion MUL_MAT_ADD row gate: %d edits'%len(P))
+          PY
+          grep -q 'GGML_HEXAGON_MM_ADD_ROWS' ggml/src/ggml-hexagon/htp-fusion.cpp
+          grep -q '#include <cstdlib>' ggml/src/ggml-hexagon/htp-fusion.cpp
+          git -C ggml diff --stat
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
