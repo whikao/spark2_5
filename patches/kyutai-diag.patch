@@ -1,11 +1,11 @@
 diff --git a/src/kyutai_stt.cpp b/src/kyutai_stt.cpp
-index 24753ed13..297806c7e 100644
+index 8b9aeb84c..565826e4e 100644
 --- a/src/kyutai_stt.cpp
 +++ b/src/kyutai_stt.cpp
-@@ -786,6 +786,51 @@ static ggml_tensor* build_mimi_transformer(ggml_context* ctx, const std::vector<
- // x: [mimi_dim, T] → integer codes [n_codebooks, T]
- // This requires iterative compute (each codebook depends on residual from previous).
- // Returns the codes as a flat int32 array.
+@@ -68,6 +68,51 @@ struct kyutai_stt_bench_stage {
+     }
+ };
+ 
 +// Diagnostic: CRISPASR_KYUTAI_DUMP_CODES=1 prints a scale-tolerant hash of
 +// the mimi projection output and the first RVQ frames, so the CPU (-ng) and
 +// HTP runs of the same audio can be diffed line-by-line to tell whether the
@@ -51,10 +51,22 @@ index 24753ed13..297806c7e 100644
 +    return v;
 +}
 +
- static void rvq_encode_group(kyutai_stt_context* sctx, ggml_tensor* x_projected, const rvq_group& rvq, int n_codebooks,
-                              std::vector<std::vector<int32_t>>& out_codes, int T) {
-     auto& hp = sctx->model.hp;
-@@ -804,6 +849,16 @@ static void rvq_encode_group(kyutai_stt_context* sctx, ggml_tensor* x_projected,
+ // Temperature-aware token selection: argmax when temp<=0, softmax sampling otherwise.
+ // When `out_prob` is non-null, also returns the softmax probability of the picked token.
+ static int sample_token(const float* logits, int vocab, float temperature, float* out_prob = nullptr) {
+@@ -449,6 +494,11 @@ extern "C" struct kyutai_stt_context* kyutai_stt_init_from_file(const char* path
+     m.buf = wl.buf;
+     sctx->convs.on_cpu = core_cpu_backend::is_cpu(sctx->backend);
+     sctx->convs.n_threads = sctx->n_threads;
++    // CRISPASR_KYUTAI_ENC_CPU: let the Mimi encoder use the CPU tiles even
++    // when the context's main backend is HTP (its nodes are pinned to CPU in
++    // mimi_encode()).
++    if (kyutai_enc_cpu_enabled() && sctx->backend_cpu && sctx->backend_cpu != sctx->backend)
++        sctx->convs.on_cpu = true;
+     auto& ts = wl.tensors;
+ 
+     auto get = [&](const char* name) -> ggml_tensor* {
+@@ -837,6 +887,16 @@ static void rvq_encode_group(kyutai_stt_context* sctx, ggml_tensor* x_projected,
      int cdim = hp.codebook_dim;
      std::vector<float> raw(cdim * T);
      ggml_backend_tensor_get(x_projected, raw.data(), 0, cdim * T * sizeof(float));
@@ -71,13 +83,29 @@ index 24753ed13..297806c7e 100644
  
      // Rearrange to frame-major: residual[t * cdim + d]
      std::vector<float> residual(cdim * T);
-@@ -921,11 +976,17 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+@@ -924,6 +984,8 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+                         std::vector<std::vector<int32_t>>& codes, int& T_frames) {
+     auto& m = sctx->model;
+     auto& hp = m.hp;
++    const bool enc_cpu_force =
++        kyutai_enc_cpu_enabled() && sctx->backend_cpu && sctx->backend_cpu != sctx->backend;
  
-         ggml_tensor* enc = build_seanet_encoder(ctx0, m.seanet, pcm);
+     // #215e UAF fix: always rebuild (sched gallocr regrow frees cached buffers).
+     ggml_cgraph* gf;
+@@ -947,17 +1009,23 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+         ggml_set_name(pcm, "pcm_input");
+         ggml_set_input(pcm);
+ 
+-        const bool on_cpu = core_cpu_backend::is_cpu(sctx->backend);
++        const bool on_cpu = core_cpu_backend::is_cpu(sctx->backend) || enc_cpu_force;
+         auto& convs = sctx->convs;
+         ggml_tensor* enc = convs.usable() ? build_seanet_encoder_cpu(ctx0, convs, m.seanet, pcm)
+                                           : build_seanet_encoder(ctx0, m.seanet, pcm);
          ggml_set_name(enc, "seanet_out");
 +        if (kyutai_dump_enabled())
 +            ggml_set_output(enc);
-         enc = build_mimi_transformer(ctx0, m.mimi_layers, enc, hp.mimi_num_heads, hp.mimi_head_dim);
+         enc = build_mimi_transformer(ctx0, m.mimi_layers, enc, hp.mimi_num_heads, hp.mimi_head_dim, hp.mimi_context,
+                                      on_cpu && hp.mimi_context > 0);
          ggml_set_name(enc, "enc_transformer_out");
 +        if (kyutai_dump_enabled())
 +            ggml_set_output(enc);
@@ -89,11 +117,11 @@ index 24753ed13..297806c7e 100644
          ggml_tensor* proj_first = conv1d_fwd(ctx0, m.rvq_first.input_proj, enc, 1);
          ggml_set_name(proj_first, "rvq_first_proj");
          ggml_tensor* proj_rest = conv1d_fwd(ctx0, m.rvq_rest.input_proj, enc, 1);
-@@ -941,6 +1002,12 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+@@ -973,6 +1041,12 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
  
      // Allocate and compute
      ggml_backend_sched_reset(sctx->sched);
-+    if (kyutai_enc_cpu_enabled() && sctx->backend_cpu && sctx->backend_cpu != sctx->backend) {
++    if (enc_cpu_force) {
 +        for (int i = 0; i < ggml_graph_n_nodes(gf); i++)
 +            ggml_backend_sched_set_tensor_backend(sctx->sched, ggml_graph_node(gf, i), sctx->backend_cpu);
 +        if (sctx->params.verbosity >= 1)
@@ -102,7 +130,16 @@ index 24753ed13..297806c7e 100644
      if (!ggml_backend_sched_alloc_graph(sctx->sched, gf)) {
          fprintf(stderr, "kyutai_stt: failed to alloc mimi encoder graph\n");
          return false;
-@@ -969,6 +1036,10 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+@@ -985,7 +1059,7 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+     // Fill the optional Mimi causal+sliding-window mask (CRISPASR_MIMI_CAUSAL).
+     // attend iff key k <= query q AND (q - k) < mimi_context. F16, [Lk, Lq].
+     ggml_tensor* mimi_mask = ggml_graph_get_tensor(gf, "mimi_causal_mask");
+-    if (mimi_mask && core_cpu_backend::is_cpu(sctx->backend) && hp.mimi_context > 0) {
++    if (mimi_mask && (core_cpu_backend::is_cpu(sctx->backend) || enc_cpu_force) && hp.mimi_context > 0) {
+         core_windowed_attention::set_mask(mimi_mask, hp.mimi_context);
+     } else if (mimi_mask) {
+         const int Tm = (int)mimi_mask->ne[1];
+@@ -1004,6 +1078,10 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
          return false;
      }
  
@@ -113,7 +150,7 @@ index 24753ed13..297806c7e 100644
      // Get T_frames from output shape
      ggml_tensor* proj_first = ggml_graph_get_tensor(gf, "rvq_first_proj");
      ggml_tensor* proj_rest = ggml_graph_get_tensor(gf, "rvq_rest_proj");
-@@ -983,6 +1054,23 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
+@@ -1018,6 +1096,23 @@ static bool mimi_encode(kyutai_stt_context* sctx, const float* pcm_24k, int n_sa
      codes.clear();
      rvq_encode_group(sctx, proj_first, m.rvq_first, hp.n_q_semantic, codes, T_frames);
      rvq_encode_group(sctx, proj_rest, m.rvq_rest, hp.n_q_acoustic, codes, T_frames);

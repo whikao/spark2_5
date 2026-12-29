@@ -18,6 +18,10 @@ on:
         description: "失败时打印构建日志（1=开）"
         required: false
         default: "1"
+      crispasr_ref:
+        description: "CrispASR ref/SHA（默认锁定已验证提交）"
+        required: false
+        default: "62fc6680a851b30a8f3b5870bb739afca4d2d2da"
 
 permissions:
   contents: write
@@ -36,6 +40,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: CrispStrobe/CrispASR
+          ref: ${{ inputs.crispasr_ref }}
           submodules: recursive
           fetch-depth: 1
 
