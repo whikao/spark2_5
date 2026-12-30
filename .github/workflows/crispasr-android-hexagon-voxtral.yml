@@ -152,6 +152,115 @@ jobs:
           grep -q 'rt-repack graph:' ggml/src/ggml-hexagon/ggml-hexagon.cpp
           git -C ggml diff --stat
 
+      - name: Apply hexagon async repack prefetch (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+
+          def patch(path, pairs):
+              s = open(path).read()
+              for i, (a, b) in enumerate(pairs):
+                  n = s.count(a)
+                  if n != 1:
+                      sys.exit('%s anchor %d matched %d' % (path, i, n))
+                  s = s.replace(a, b, 1)
+              open(path, 'w').write(s)
+
+          G = 'ggml/src/ggml-hexagon/ggml-hexagon.cpp'
+
+          async_block = '''
+          // --- async weight repack prefetch (CPU) overlapped with DSP compute ---
+          static std::thread g_hex_repack_thread;
+          static std::vector<ggml_tensor *> g_hex_repack_pending;
+
+          static void hex_repack_worker(std::vector<ggml_tensor *> ts) {
+              const auto t0 = std::chrono::steady_clock::now();
+              size_t bytes = 0;
+              int n = 0;
+              for (ggml_tensor * t : ts) {
+                  if (!t) continue;
+                  const bool need = t->data && !ggml_hexagon_tensor_is_tiled(t) && ggml_hexagon_tensor_can_tile(t);
+                  ggml_hexagon_tensor_repack(t, nullptr);
+                  if (need) { n++; bytes += ggml_nbytes(t); }
+              }
+              if (n > 0) {
+                  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                  fprintf(stderr, "ggml-hex: async-repack: %d tensors, %.1f MB, %.1f ms\\n", n, bytes / 1048576.0, ms);
+              }
+          }
+
+          static void hex_repack_wait() {
+              if (g_hex_repack_thread.joinable()) g_hex_repack_thread.join();
+          }
+
+          static void hex_repack_launch_pending() {
+              if (g_hex_repack_pending.empty()) return;
+              hex_repack_wait();
+              g_hex_repack_thread = std::thread(hex_repack_worker, std::move(g_hex_repack_pending));
+              g_hex_repack_pending.clear();
+          }
+
+          extern "C" void ggml_hexagon_repack_prefetch(struct ggml_tensor ** tensors, int n) {
+              const char * e = getenv("GGML_HEXAGON_REPACK_ASYNC");
+              if (e && e[0] == '0') return;
+              hex_repack_wait();
+              g_hex_repack_pending.clear();
+              for (int i = 0; i < n; ++i) {
+                  if (tensors[i]) g_hex_repack_pending.push_back(tensors[i]);
+              }
+          }
+
+          '''
+
+          patch(G, [
+              ('rt-repack %s|size %zu\\n", sess->c_name()',
+               'rt-repack %s|size %zu\\n", sess ? sess->c_name() : "-"'),
+              ('static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {',
+               async_block + 'static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {'),
+              ('    const std::vector<htp_opnode> * nodes_ptr = nullptr;',
+               '    hex_repack_wait();\n\n    const std::vector<htp_opnode> * nodes_ptr = nullptr;'),
+              ('    for (const auto & node : *nodes_ptr) {\n        sess->enqueue_op(node);',
+               '    hex_repack_launch_pending();\n\n    for (const auto & node : *nodes_ptr) {\n        sess->enqueue_op(node);'),
+          ])
+
+          V = 'src/voxtral.cpp'
+
+          prefetch_block = '''
+          // LLM weight repack runs on the CPU while the encoder runs on the DSP.
+          extern "C" void ggml_hexagon_repack_prefetch(struct ggml_tensor ** tensors, int n) __attribute__((weak));
+
+          static void voxtral_hex_prefetch_weights(voxtral_context * ctx) {
+              if (!ggml_hexagon_repack_prefetch) return;
+              static bool done = false;
+              if (done) return;
+              done = true;
+              std::vector<ggml_tensor *> ts;
+              for (auto & kv : ctx->model.tensors) {
+                  if (kv.first.compare(0, 6, "audio.") == 0) continue;
+                  if (kv.second) ts.push_back(kv.second);
+              }
+              if (!ts.empty()) {
+                  fprintf(stderr, "voxtral: prefetch repack %zu LLM tensors on CPU (overlaps encoder)\\n", ts.size());
+                  ggml_hexagon_repack_prefetch(ts.data(), (int) ts.size());
+              }
+          }
+
+          '''
+
+          patch(V, [
+              ('extern "C" float* voxtral_run_encoder(voxtral_context* ctx',
+               prefetch_block + 'extern "C" float* voxtral_run_encoder(voxtral_context* ctx'),
+              ('    voxtral_bench_stage _b("encoder");\n    const auto& hp = ctx->model.hparams;',
+               '    voxtral_bench_stage _b("encoder");\n    voxtral_hex_prefetch_weights(ctx);\n    const auto& hp = ctx->model.hparams;'),
+          ])
+
+          print('async repack prefetch edits ok')
+          PY
+          grep -q 'async-repack' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          grep -q 'voxtral_hex_prefetch_weights' src/voxtral.cpp
+          git -C ggml diff --stat
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
