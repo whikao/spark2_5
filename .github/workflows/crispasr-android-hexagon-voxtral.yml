@@ -494,22 +494,32 @@ jobs:
               g_hex_src_map[t] = std::make_pair(src, nbytes);
           }
 
-          // Strict whitelist: only Llama/Mistral blocks + lm_head, which are always
-          // pure MUL_MAT weight operands in CrispASR's LLM graphs (never embeddings).
+          // Strict whitelist: Llama/Mistral LLM blocks + lm_head and the audio encoder's
+          // matmul/im2col weights. Every entry is a pure MUL_MAT weight operand in
+          // CrispASR's graphs (never used as an embedding table), so it is always
+          // tiled before first use; anything not repacked would stay uninitialised.
           extern "C" int ggml_hexagon_defer_weight_copy(const ggml_tensor * t) {
               if (!t) return 0;
               const char * e = getenv("CRISPASR_HEX_DEFER_COPY");
               if (e && e[0] == '0') return 0;
               const char * n = t->name;
               if (!n || !n[0]) return 0;
-              if (strcmp(n, "output.weight") == 0) return htp_is_tiled_weight_tensor(t) ? 1 : 0;
-              if (strncmp(n, "blk.", 4) != 0) return 0;
-              const char * dot = strchr(n + 4, '.');
-              if (!dot) return 0;
-              const char * suf = dot + 1;
+              const char * suf = nullptr;
+              if (strcmp(n, "output.weight") == 0 || strcmp(n, "audio.conv.1.weight") == 0 ||
+                  strcmp(n, "audio.conv.2.weight") == 0) {
+                  suf = n;
+              } else if (strncmp(n, "blk.", 4) == 0) {
+                  const char * dot = strchr(n + 4, '.');
+                  if (dot) suf = dot + 1;
+              } else if (strncmp(n, "audio.blk.", 10) == 0) {
+                  const char * dot = strchr(n + 10, '.');
+                  if (dot) suf = dot + 1;
+              }
+              if (!suf) return 0;
               static const char * ok[] = {
+                  "output.weight", "audio.conv.1.weight", "audio.conv.2.weight",
                   "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
-                  "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+                  "attn_out.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
               };
               int hit = 0;
               for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); ++i) {
@@ -571,6 +581,7 @@ jobs:
           grep -q 'ggml_hexagon_defer_weight_copy' src/core/gguf_loader.cpp
           grep -q 'direct from gguf' ggml/src/ggml-hexagon/ggml-hexagon.cpp
           grep -q 'kept gguf mmap' src/core/gguf_loader.cpp
+          grep -q 'audio.conv.1.weight' ggml/src/ggml-hexagon/ggml-hexagon.cpp
           git -C ggml diff --stat
 
       - name: Build (Snapdragon toolchain image)
