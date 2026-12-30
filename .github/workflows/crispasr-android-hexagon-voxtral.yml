@@ -122,6 +122,36 @@ jobs:
           grep -q '#include <cstdlib>' ggml/src/ggml-hexagon/htp-fusion.cpp
           git -C ggml diff --stat
 
+      - name: Apply hexagon repack parallel + timing (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          p='ggml/src/ggml-hexagon/htp-repack.cpp'
+          s=open(p).read()
+          a1="        for (int nt : { 4, 3, 2 }) {\n"
+          b1="        for (int nt : { 8, 6, 4, 3, 2 }) {\n"
+          a2="    std::thread workers[3];\n"
+          b2="    std::thread workers[7];\n"
+          P1=[(a1,b1),(a2,b2)]
+          for i,(a,b) in enumerate(P1):
+              n=s.count(a)
+              if n!=1: sys.exit('repack anchor %d matched %d'%(i,n))
+              s=s.replace(a,b,1)
+          open(p,'w').write(s)
+          p='ggml/src/ggml-hexagon/ggml-hexagon.cpp'
+          s=open(p).read()
+          a3="static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {\n    for (int i = 0; i < graph->n_nodes; ++i) {\n        ggml_tensor * n = graph->nodes[i];\n        if (!ggml_hexagon_op_is_compute(n)) {\n            continue;\n        }\n        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {\n            ggml_hexagon_tensor_repack(n->src[0], sess);\n        }\n    }\n}\n"
+          b3="static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {\n    const auto t0 = std::chrono::steady_clock::now();\n    int n_rep = 0;\n    size_t rep_bytes = 0;\n    for (int i = 0; i < graph->n_nodes; ++i) {\n        ggml_tensor * n = graph->nodes[i];\n        if (!ggml_hexagon_op_is_compute(n)) {\n            continue;\n        }\n        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {\n            ggml_tensor * w = n->src[0];\n            const bool need = w && w->data && !ggml_hexagon_tensor_is_tiled(w) && ggml_hexagon_tensor_can_tile(w);\n            ggml_hexagon_tensor_repack(w, sess);\n            if (need) {\n                n_rep++;\n                rep_bytes += ggml_nbytes(w);\n            }\n        }\n    }\n    if (n_rep > 0) {\n        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();\n        fprintf(stderr, \"ggml-hex: rt-repack graph: %d tensors, %.1f MB, %.1f ms\\n\", n_rep, rep_bytes / 1048576.0, ms);\n    }\n}\n"
+          m=s.count(a3)
+          if m!=1: sys.exit('ggml-hexagon anchor matched %d'%m)
+          open(p,'w').write(s.replace(a3,b3,1))
+          print('repack inline edit ok')
+          PY
+          grep -q 'std::thread workers\[7\]' ggml/src/ggml-hexagon/htp-repack.cpp
+          grep -q 'rt-repack graph:' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          git -C ggml diff --stat
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
