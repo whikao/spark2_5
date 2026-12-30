@@ -1129,6 +1129,7 @@ jobs:
               std::vector<float> embeds((size_t)T_prompt * (size_t)dim);
               for (int g = 0; g < n_chunks; g += batch_n) {
                   const int nseq = std::min(batch_n, n_chunks - g);
+                  const auto t_group = std::chrono::steady_clock::now();
                   std::vector<int32_t> cur(nseq, Ops::eos_id);
                   std::vector<char> active(nseq, 1);
                   // ---- prefill each slot on the single-sequence path ----
@@ -1217,6 +1218,9 @@ jobs:
                       }
                       free(lg);
                   }
+                  fprintf(stderr, "crispasr[%s][batch]: group %d/%d done in %.1fs (%d chunks)\n", BE,
+                          g / batch_n + 1, (n_chunks + batch_n - 1) / batch_n,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t_group).count(), nseq);
                   // ---- detokenize ----
                   for (int b = 0; b < nseq; b++) {
                       const int c = g + b;
