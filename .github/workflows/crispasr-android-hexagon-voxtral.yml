@@ -729,6 +729,612 @@ jobs:
           grep -q 'kv budget %d tokens exceeds single-pass cap' examples/cli/crispasr_llm_pipeline.h
           grep -q 'CRISPASR_VOXTRAL_AUTOSPLIT' examples/cli/crispasr_llm_pipeline.h
 
+      - name: Apply long-form overlap + LCS boundary dedup (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = 'examples/cli/crispasr_llm_pipeline.h'
+          s = open(p).read()
+
+          a1 = '#include "core/greedy_decode.h"\n'
+          b1 = '#include "core/greedy_decode.h"\n#include "crispasr_lcs_dedup.h"\n'
+          assert s.count(a1) == 1, 'include %d' % s.count(a1)
+
+          a2 = """        constexpr int kMaxKvTokens = 20000;             // ~2.46 GB f16 KV
+                  constexpr int kSegSamples = 900 * kSampleRate;  // <= 900 s per block
+          """
+          b2 = """        const int max_kv_tokens = [] {
+                      const char* e = std::getenv("CRISPASR_VOXTRAL_SPLIT_TOKENS");
+                      int v = (e && *e) ? std::atoi(e) : 20000;
+                      return v < 1024 ? 1024 : v;
+                  }();  // ~2.46 GB f16 KV at the default 20000
+                  const int split_s = [] {
+                      const char* e = std::getenv("CRISPASR_VOXTRAL_SPLIT_SECONDS");
+                      int v = (e && *e) ? std::atoi(e) : 900;
+                      return v < 60 ? 60 : v;
+                  }();
+                  const int kSegSamples = split_s * kSampleRate;  // <= 900 s per block
+          """
+          assert s.count(a2) == 1, 'seg %d' % s.count(a2)
+
+          a3 = """            std::vector<crispasr_segment> merged;
+                      int seg_start = 0;
+          """
+          b3 = """            const int overlap_s = [] {
+                          const char* e = std::getenv("CRISPASR_VOXTRAL_OVERLAP");
+                          if (!e || !*e)
+                              return 5;
+                          int v = std::atoi(e);
+                          return v < 0 ? 0 : v;
+                      }();
+                      std::vector<std::vector<crispasr_segment>> per_slice;
+                      int seg_start = 0;
+          """
+          assert s.count(a3) == 1, 'merged %d' % s.count(a3)
+
+          a4 = """                auto part = crispasr_run_voxtral_style_pipeline_streamed<Ops>(
+                              ctx, samples + seg_start, seg_len,
+                              t_offset_cs + (int64_t)((double)seg_start / (double)kSampleRate * 100.0), params);
+                          for (auto& s : part)
+                              merged.push_back(std::move(s));
+                          seg_start += seg_len;
+                      }
+                      return merged;
+          """
+          b4 = """                const bool has_next = (seg_start + seg_len < n_samples);
+                          const int pass_len = (overlap_s > 0 && has_next)
+                                                   ? std::min(n_samples - seg_start, seg_len + overlap_s * kSampleRate)
+                                                   : seg_len;
+                          auto part = crispasr_run_voxtral_style_pipeline_streamed<Ops>(
+                              ctx, samples + seg_start, pass_len,
+                              t_offset_cs + (int64_t)((double)seg_start / (double)kSampleRate * 100.0), params);
+                          if (pass_len > seg_len) {
+                              // The tail overlap is decoded here only to give the cut context;
+                              // its timestamps belong to the next block, so clamp them there.
+                              const int64_t cut_cs =
+                                  t_offset_cs + (int64_t)((double)(seg_start + seg_len) / kSampleRate * 100.0);
+                              for (auto& s : part)
+                                  if (s.t1 > cut_cs)
+                                      s.t1 = cut_cs;
+                          }
+                          per_slice.push_back(std::move(part));
+                          seg_start += seg_len;
+                      }
+                      // Drop the text duplicated across each overlap at the token level
+                      // (LCS against the previous block's tail); the same merge the
+                      // Parakeet/Granite chunk-overlap path uses.
+                      if (overlap_s > 0 && per_slice.size() > 1) {
+                          crispasr_lcs::apply_lcs_chunk_dedup(per_slice, std::max(64, overlap_s * 16), /*min_lcs_length=*/6);
+                      }
+                      std::vector<crispasr_segment> merged;
+                      for (auto& part : per_slice)
+                          for (auto& s : part)
+                              merged.push_back(std::move(s));
+                      return merged;
+          """
+          assert s.count(a4) == 1, 'loop %d' % s.count(a4)
+
+          s = s.replace(a1, b1, 1).replace(a2, b2, 1).replace(a3, b3, 1).replace(a4, b4, 1)
+          # recursion guard: a sub-block that carries an overlap tail is longer than the
+          # block limit and would otherwise split itself forever
+          a5 = "        const int est_seconds = (n_samples + kSampleRate - 1) / kSampleRate;"
+          assert s.count(a5) == 1, 'est_seconds %d' % s.count(a5)
+          s = s.replace(a5, "        static thread_local int split_depth = 0;\n" + a5, 1)
+          a6 = "        if (autosplit && est_tokens > kMaxKvTokens && n_samples > kSegSamples) {"
+          assert s.count(a6) == 1, 'if %d' % s.count(a6)
+          s = s.replace(a6, "        if (autosplit && split_depth == 0 && est_tokens > kMaxKvTokens && n_samples > kSegSamples) {", 1)
+          a7 = "            const int overlap_s = [] {"
+          assert s.count(a7) == 1, 'ov %d' % s.count(a7)
+          s = s.replace(a7, "            split_depth++;\n" + a7, 1)
+          a8 = """            std::vector<crispasr_segment> merged;
+                      for (auto& part : per_slice)"""
+          assert s.count(a8) == 1, 'merged2 %d' % s.count(a8)
+          s = s.replace(a8, "            split_depth--;\n" + a8, 1)
+          s = s.replace("est_tokens > kMaxKvTokens", "est_tokens > max_kv_tokens")
+          s = s.replace("BE, est_tokens, kMaxKvTokens,", "BE, est_tokens, max_kv_tokens,")
+          assert "kMaxKvTokens" not in s, 'leftover kMaxKvTokens'
+          open(p, 'w').write(s)
+          print('overlap+lcs inline edits ok')
+          PY
+          grep -q 'CRISPASR_VOXTRAL_SPLIT_SECONDS' examples/cli/crispasr_llm_pipeline.h
+          grep -q 'CRISPASR_VOXTRAL_OVERLAP' examples/cli/crispasr_llm_pipeline.h
+          grep -q 'apply_lcs_chunk_dedup' examples/cli/crispasr_llm_pipeline.h
+          grep -q 'split_depth' examples/cli/crispasr_llm_pipeline.h
+      - name: Apply batched chunk decode (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          BLOCK = r'''// ===========================================================================
+          // Batched decode (CRISPASR_VOXTRAL_BATCH): N independent chunk sequences in
+          // one graph. KV layout per slot: kv[hd, max_ctx, n_kv, n_layers * slots].
+          // Same math as the single-sequence path, with eager attention (mul_mat /
+          // soft_max_ext / mul_mat, F32 scores; KV heads broadcast by mul_mat), T==1
+          // only. Prompts are prefilled by the single-sequence path and copied in.
+          // ===========================================================================
+
+          static void voxtral_bkv_release(voxtral_context* ctx) {
+              if (ctx->bkv_buf)
+                  ggml_backend_buffer_free(ctx->bkv_buf);
+              if (ctx->bkv_ctx)
+                  ggml_free(ctx->bkv_ctx);
+              ctx->bkv_buf = nullptr;
+              ctx->bkv_ctx = nullptr;
+              ctx->bkv_k = ctx->bkv_v = nullptr;
+              ctx->bkv_max_ctx = 0;
+              ctx->bkv_slots = 0;
+          }
+
+          extern "C" int voxtral_kv_init_batch(voxtral_context* ctx, int n_slots, int max_ctx) {
+              if (!ctx || n_slots < 1 || max_ctx < 1)
+                  return 0;
+              const auto& hp = ctx->model.hparams;
+              const int hd = (int)hp.llm_head_dim, n_kv = (int)hp.llm_n_kv_heads, nl = (int)hp.llm_n_layers;
+              if (ctx->bkv_k && ctx->bkv_slots == n_slots && ctx->bkv_max_ctx >= max_ctx)
+                  return 1;
+              voxtral_bkv_release(ctx);
+              ggml_init_params kp = {ggml_tensor_overhead() * 4 + 1024, nullptr, true};
+              ctx->bkv_ctx = ggml_init(kp);
+              ctx->bkv_k = ggml_new_tensor_4d(ctx->bkv_ctx, GGML_TYPE_F16, hd, max_ctx, n_kv, nl * n_slots);
+              ctx->bkv_v = ggml_new_tensor_4d(ctx->bkv_ctx, GGML_TYPE_F16, hd, max_ctx, n_kv, nl * n_slots);
+              const size_t kb = ggml_nbytes(ctx->bkv_k), vb = ggml_nbytes(ctx->bkv_v);
+              ggml_backend_t kv_backend = core_attn::kv_backend_from_env(ctx->backend, ctx->backend_cpu, "voxtral");
+              ctx->bkv_buf = ggml_backend_alloc_buffer(kv_backend, kb + vb);
+              if (!ctx->bkv_buf) {
+                  fprintf(stderr, "voxtral: batch kv alloc failed (%d slots x %d ctx = %d MiB)\n", n_slots, max_ctx,
+                          (int)((kb + vb) / 1048576));
+                  voxtral_bkv_release(ctx);
+                  return 0;
+              }
+              char* base = (char*)ggml_backend_buffer_get_base(ctx->bkv_buf);
+              ggml_backend_tensor_alloc(ctx->bkv_buf, ctx->bkv_k, base);
+              ggml_backend_tensor_alloc(ctx->bkv_buf, ctx->bkv_v, base + kb);
+              ctx->bkv_slots = n_slots;
+              ctx->bkv_max_ctx = max_ctx;
+              if (ctx->params.verbosity >= 1)
+                  fprintf(stderr, "voxtral: batch kv cache %d MiB (%d slots x %d ctx, hd=%d n_kv=%d nl=%d)\n",
+                          (int)((kb + vb) / 1048576), n_slots, max_ctx, hd, n_kv, nl);
+              return 1;
+          }
+
+          // Copy rows [0, n_tokens) of the single-sequence KV cache (just prefilled)
+          // into batch slot `slot` (layer il lands at dim3 index il*slots + slot).
+          extern "C" int voxtral_kv_copy_to_slot(voxtral_context* ctx, int slot, int n_tokens) {
+              if (!ctx || !ctx->kv_k || !ctx->bkv_k || slot < 0 || slot >= ctx->bkv_slots)
+                  return 0;
+              const auto& hp = ctx->model.hparams;
+              const int hd = (int)hp.llm_head_dim, n_kv = (int)hp.llm_n_kv_heads, nl = (int)hp.llm_n_layers;
+              if (n_tokens > ctx->kv_max_ctx || n_tokens > ctx->bkv_max_ctx)
+                  return 0;
+              const size_t blk = (size_t)hd * n_tokens * ggml_type_size(ctx->kv_k->type);
+              std::vector<uint8_t> host(blk);
+              for (int il = 0; il < nl; il++) {
+                  for (int h = 0; h < n_kv; h++) {
+                      const size_t so = (size_t)il * ctx->kv_k->nb[3] + (size_t)h * ctx->kv_k->nb[2];
+                      const size_t dof = (size_t)(il * ctx->bkv_slots + slot) * ctx->bkv_k->nb[3] +
+                                         (size_t)h * ctx->bkv_k->nb[2];
+                      ggml_backend_tensor_get(ctx->kv_k, host.data(), so, blk);
+                      ggml_backend_tensor_set(ctx->bkv_k, host.data(), dof, blk);
+                      ggml_backend_tensor_get(ctx->kv_v, host.data(), so, blk);
+                      ggml_backend_tensor_set(ctx->bkv_v, host.data(), dof, blk);
+                  }
+              }
+              return 1;
+          }
+
+          // One decode step (T == 1) for `n_seq` sequences at position n_past.
+          static ggml_cgraph* voxtral_build_graph_llm_kv_batch(voxtral_context* ctx, int n_past, int n_seq) {
+              const auto& m = ctx->model;
+              const auto& hp = m.hparams;
+              const int d = (int)hp.llm_d_model, n_q = (int)hp.llm_n_heads, n_kv = (int)hp.llm_n_kv_heads;
+              const int hd = (int)hp.llm_head_dim;
+              const int nl = (int)hp.llm_n_layers;
+              const int BS = ctx->bkv_slots;
+              const float eps = hp.llm_rms_eps, theta = hp.llm_rope_theta, scale = 1.0f / std::sqrt((float)hd);
+              const int Lk = n_past + 1;
+              GGML_ASSERT(ctx->bkv_k && ctx->bkv_v && Lk <= ctx->bkv_max_ctx);
+
+              ggml_init_params ip = {ctx->compute_meta.size(), ctx->compute_meta.data(), true};
+              ggml_context* ctx0 = ggml_init(ip);
+              ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
+
+              ggml_tensor* embeds = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, n_seq);
+              ggml_set_name(embeds, "inputs_embeds");
+              ggml_set_input(embeds);
+              ggml_tensor* positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+              ggml_set_name(positions, "positions");
+              ggml_set_input(positions);
+
+              ggml_tensor* cur = embeds;
+              for (int il = 0; il < nl; il++) {
+                  const auto& b = m.llm.blocks[il];
+                  ggml_tensor* residual = cur;
+                  ggml_tensor* x = ggml_mul(ctx0, ggml_rms_norm(ctx0, cur, eps), b.attn_norm_w);
+                  ggml_tensor* Q = ggml_mul_mat(ctx0, b.attn_q_w, x);
+                  ggml_tensor* K = ggml_mul_mat(ctx0, b.attn_k_w, x);
+                  ggml_tensor* V = ggml_mul_mat(ctx0, b.attn_v_w, x);
+                  Q = ggml_reshape_4d(ctx0, Q, hd, n_q, 1, n_seq);
+                  K = ggml_reshape_4d(ctx0, K, hd, n_kv, 1, n_seq);
+                  V = ggml_reshape_4d(ctx0, V, hd, n_kv, 1, n_seq);
+                  Q = ggml_rope_ext(ctx0, Q, positions, nullptr, hd, GGML_ROPE_TYPE_NEOX, (int)hp.llm_max_pos, theta, 1.f,
+                                    0.f, 1.f, 32.f, 1.f);
+                  K = ggml_rope_ext(ctx0, K, positions, nullptr, hd, GGML_ROPE_TYPE_NEOX, (int)hp.llm_max_pos, theta, 1.f,
+                                    0.f, 1.f, 32.f, 1.f);
+                  const size_t loff = (size_t)il * BS * ctx->bkv_k->nb[3];
+                  ggml_tensor* kw = ggml_view_4d(ctx0, ctx->bkv_k, hd, 1, n_kv, n_seq, ctx->bkv_k->nb[1],
+                                                 ctx->bkv_k->nb[2], ctx->bkv_k->nb[3], loff + (size_t)n_past * ctx->bkv_k->nb[1]);
+                  ggml_tensor* vw = ggml_view_4d(ctx0, ctx->bkv_v, hd, 1, n_kv, n_seq, ctx->bkv_v->nb[1],
+                                                 ctx->bkv_v->nb[2], ctx->bkv_v->nb[3], loff + (size_t)n_past * ctx->bkv_v->nb[1]);
+                  ggml_tensor* kc = ggml_cpy(ctx0, ggml_permute(ctx0, K, 0, 2, 1, 3), kw);
+                  ggml_tensor* vc = ggml_cpy(ctx0, ggml_permute(ctx0, V, 0, 2, 1, 3), vw);
+                  ggml_build_forward_expand(gf, kc);
+                  ggml_build_forward_expand(gf, vc);
+                  ggml_tensor* Kc = ggml_cont(ctx0, ggml_view_4d(ctx0, ctx->bkv_k, hd, Lk, n_kv, n_seq, ctx->bkv_k->nb[1],
+                                                                 ctx->bkv_k->nb[2], ctx->bkv_k->nb[3], loff));
+                  ggml_tensor* Vc = ggml_view_4d(ctx0, ctx->bkv_v, hd, Lk, n_kv, n_seq, ctx->bkv_v->nb[1],
+                                                 ctx->bkv_v->nb[2], ctx->bkv_v->nb[3], loff);
+                  ggml_tensor* Qp = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));
+                  ggml_tensor* sc = ggml_mul_mat(ctx0, Kc, Qp);
+                  sc = ggml_soft_max_ext(ctx0, sc, nullptr, scale, 0.0f);
+                  ggml_tensor* Vt = ggml_cont(ctx0, ggml_transpose(ctx0, Vc));
+                  ggml_tensor* o = ggml_mul_mat(ctx0, Vt, sc);
+                  o = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, o, 0, 2, 1, 3)), hd * n_q, n_seq);
+                  cur = ggml_add(ctx0, residual, ggml_mul_mat(ctx0, b.attn_output_w, o));
+                  residual = cur;
+                  x = ggml_mul(ctx0, ggml_rms_norm(ctx0, cur, eps), b.ffn_norm_w);
+                  cur = ggml_add(ctx0, residual, core_ffn::swiglu(ctx0, x, b.ffn_gate_w, b.ffn_up_w, b.ffn_down_w));
+              }
+              cur = ggml_mul(ctx0, ggml_rms_norm(ctx0, cur, eps), m.llm.output_norm_w);
+              cur = ggml_mul_mat(ctx0, m.llm.output_w, cur);
+              ggml_set_name(cur, "logits");
+              ggml_set_output(cur);
+              ggml_build_forward_expand(gf, cur);
+              ggml_free(ctx0);
+              return gf;
+          }
+
+          // Returns (vocab, n_seq) logits, sequence-major columns. Caller frees.
+          extern "C" float* voxtral_run_llm_kv_batch(voxtral_context* ctx, const float* inputs_embeds, int n_tokens, int n_past,
+                                                    int n_seq, int* out_vocab_size) {
+              if (!ctx || !inputs_embeds || n_tokens != 1 || n_seq < 1 || !ctx->bkv_k)
+                  return nullptr;
+              voxtral_bench_stage _b("llm_kv_batch");
+              const auto& hp = ctx->model.hparams;
+              const int d = (int)hp.llm_d_model, vocab = (int)hp.llm_vocab_size;
+              if (n_past + n_tokens > ctx->bkv_max_ctx || n_seq > ctx->bkv_slots)
+                  return nullptr;
+              std::vector<int32_t> pos = {(int32_t)n_past};
+              ggml_cgraph* gf = voxtral_build_graph_llm_kv_batch(ctx, n_past, n_seq);
+              ggml_backend_sched_reset(ctx->sched);
+              if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
+                  fprintf(stderr, "voxtral: failed to alloc llm_kv_batch graph\n");
+                  return nullptr;
+              }
+              ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "inputs_embeds"), inputs_embeds, 0,
+                                      (size_t)d * n_seq * sizeof(float));
+              ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "positions"), pos.data(), 0, sizeof(int32_t));
+              if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
+                  fprintf(stderr, "voxtral: llm_kv_batch graph compute failed\n");
+                  return nullptr;
+              }
+              ggml_tensor* out = ggml_graph_get_tensor(gf, "logits");
+              if (!out)
+                  return nullptr;
+              if (out_vocab_size)
+                  *out_vocab_size = vocab;
+              float* r = (float*)malloc((size_t)vocab * n_seq * sizeof(float));
+              ggml_backend_tensor_get(out, r, 0, (size_t)vocab * n_seq * sizeof(float));
+              return r;
+          }
+
+          '''
+          PIPE = r'''
+          // ---- Batched long-form pipeline (CRISPASR_VOXTRAL_BATCH) -----------------
+          // Independent 30 s chunks: each gets its own prompt and KV slot. Prefill runs
+          // on the single-sequence path (one chunk at a time), decode steps run `nseq`
+          // sequences in one graph. Greedy only; no cross-chunk context, so the text at
+          // chunk boundaries may differ from the single-pass path.
+          template <typename Ops>
+          std::vector<crispasr_segment> crispasr_run_voxtral_style_pipeline_batched(typename Ops::CtxT* ctx, const float* samples,
+                                                                                    int n_samples, int64_t t_offset_cs,
+                                                                                    const whisper_params& params, int batch_n) {
+              std::vector<crispasr_segment> out;
+              if (!ctx || !samples || n_samples <= 0 || batch_n < 2)
+                  return out;
+              const char* BE = Ops::name();
+              constexpr int kSampleRate = 16000;
+              constexpr int kChunkSamples = 30 * kSampleRate;
+              const int n_chunks = (n_samples + kChunkSamples - 1) / kChunkSamples;
+
+              const std::string prefix = Ops::build_prefix(params);
+              const std::string suffix = Ops::build_suffix(params);
+              int n_prefix = 0, n_suffix = 0;
+              int32_t* pid = Ops::tokenize(ctx, prefix.c_str(), &n_prefix);
+              int32_t* sid = Ops::tokenize(ctx, suffix.c_str(), &n_suffix);
+              if (!pid || !sid) {
+                  free(pid);
+                  free(sid);
+                  return out;
+              }
+
+              int N_enc = 0, dim = 0, vocab = 0;
+              std::vector<float> audio_all;
+              for (int c = 0; c < n_chunks; c++) {
+                  const int start = c * kChunkSamples;
+                  const int len = std::min(kChunkSamples, n_samples - start);
+                  int n_mels = 0, T_mel = 0;
+                  float* mel = Ops::compute_mel(ctx, samples + start, len, &n_mels, &T_mel);
+                  if (!mel) {
+                      free(pid);
+                      free(sid);
+                      return out;
+                  }
+                  int N = 0, pdim = 0;
+                  float* ae = Ops::run_encoder(ctx, mel, n_mels, T_mel, &N, &pdim);
+                  free(mel);
+                  if (!ae) {
+                      free(pid);
+                      free(sid);
+                      return out;
+                  }
+                  if (c == 0) {
+                      N_enc = N;
+                      dim = pdim;
+                      audio_all.reserve((size_t)n_chunks * (size_t)N * (size_t)dim);
+                  } else if (N != N_enc || pdim != dim) {
+                      free(ae);
+                      free(pid);
+                      free(sid);
+                      return out;
+                  }
+                  audio_all.insert(audio_all.end(), ae, ae + (size_t)N * (size_t)dim);
+                  free(ae);
+              }
+
+              const int T_prompt = n_prefix + N_enc + n_suffix;
+              std::vector<int32_t> ids;
+              ids.reserve((size_t)T_prompt);
+              ids.insert(ids.end(), pid, pid + n_prefix);
+              for (int i = 0; i < N_enc; i++)
+                  ids.push_back(Ops::audio_pad_id);
+              ids.insert(ids.end(), sid, sid + n_suffix);
+              free(pid);
+              free(sid);
+
+              float* text_embeds = Ops::embed_tokens(ctx, ids.data(), T_prompt);
+              if (!text_embeds)
+                  return out;
+              std::vector<int> pad_pos;
+              pad_pos.reserve(N_enc);
+              for (int i = 0; i < T_prompt; i++)
+                  if (ids[i] == Ops::audio_pad_id)
+                      pad_pos.push_back(i);
+
+              const int max_new = std::max(params.max_new_tokens, 512);
+              if (!Ops::kv_init(ctx, T_prompt + 64) || !Ops::kv_init_batch(ctx, batch_n, T_prompt + max_new + 16)) {
+                  free(text_embeds);
+                  return out;
+              }
+              if (!params.no_prints) {
+                  fprintf(stderr, "crispasr[%s][batch]: %d chunks (30 s each), %d slots, prompt %d tokens, max_new %d\n", BE,
+                          n_chunks, batch_n, T_prompt, max_new);
+              }
+
+              std::vector<float> embeds((size_t)T_prompt * (size_t)dim);
+              for (int g = 0; g < n_chunks; g += batch_n) {
+                  const int nseq = std::min(batch_n, n_chunks - g);
+                  std::vector<int32_t> cur(nseq, Ops::eos_id);
+                  std::vector<char> active(nseq, 1);
+                  // ---- prefill each slot on the single-sequence path ----
+                  for (int b = 0; b < nseq; b++) {
+                      std::memcpy(embeds.data(), text_embeds, (size_t)T_prompt * (size_t)dim * sizeof(float));
+                      const float* aud = audio_all.data() + (size_t)(g + b) * (size_t)N_enc * (size_t)dim;
+                      for (int i = 0; i < N_enc; i++)
+                          std::memcpy(embeds.data() + (size_t)pad_pos[i] * (size_t)dim, aud + (size_t)i * (size_t)dim,
+                                      (size_t)dim * sizeof(float));
+                      Ops::kv_reset(ctx);
+                      int nt = 0;
+                      float* lg = Ops::run_llm_kv(ctx, embeds.data(), T_prompt, 0, &nt, &vocab);
+                      if (!lg) {
+                          free(text_embeds);
+                          return out;
+                      }
+                      int t = 0;
+                      float best = lg[0];
+                      for (int v = 1; v < vocab; v++)
+                          if (lg[v] > best) {
+                              best = lg[v];
+                              t = v;
+                          }
+                      free(lg);
+                      if (!Ops::kv_copy_to_slot(ctx, b, T_prompt)) {
+                          free(text_embeds);
+                          return out;
+                      }
+                      cur[b] = t;
+                  }
+                  // ---- batched greedy decode ----
+                  std::vector<std::vector<int32_t>> toks(nseq);
+                  std::vector<std::vector<float>> confs(nseq);
+                  for (int b = 0; b < nseq; b++) {
+                      if (cur[b] == Ops::eos_id)
+                          active[b] = 0;
+                      else {
+                          toks[b].push_back(cur[b]);
+                          confs[b].push_back(-1.0f);
+                      }
+                  }
+                  int n_past = T_prompt;
+                  for (int step = 0; step < max_new; step++) {
+                      int n_active = 0;
+                      for (int b = 0; b < nseq; b++)
+                          n_active += active[b] ? 1 : 0;
+                      if (!n_active)
+                          break;
+                      float* emb1 = Ops::embed_tokens(ctx, cur.data(), nseq);
+                      if (!emb1) {
+                          free(text_embeds);
+                          return out;
+                      }
+                      int vv = 0;
+                      float* lg = Ops::run_llm_kv_batch(ctx, emb1, 1, n_past, nseq, &vv);
+                      free(emb1);
+                      if (!lg) {
+                          free(text_embeds);
+                          return out;
+                      }
+                      n_past++;
+                      vocab = vv;
+                      for (int b = 0; b < nseq; b++) {
+                          if (!active[b]) {
+                              cur[b] = Ops::eos_id;
+                              continue;
+                          }
+                          const float* col = lg + (size_t)b * (size_t)vocab;
+                          int t = 0;
+                          float best = col[0];
+                          for (int v = 1; v < vocab; v++)
+                              if (col[v] > best) {
+                                  best = col[v];
+                                  t = v;
+                              }
+                          cur[b] = t;
+                          if (t == Ops::eos_id || (int)toks[b].size() >= max_new) {
+                              active[b] = 0;
+                          } else {
+                              double sum = 0.0;
+                              for (int v = 0; v < vocab; v++)
+                                  sum += std::exp((double)col[v] - (double)col[t]);
+                              toks[b].push_back(t);
+                              confs[b].push_back((float)(1.0 / sum));
+                          }
+                      }
+                      free(lg);
+                  }
+                  // ---- detokenize ----
+                  for (int b = 0; b < nseq; b++) {
+                      const int c = g + b;
+                      crispasr_segment seg;
+                      seg.tokens.reserve(toks[b].size());
+                      std::string text;
+                      for (size_t i = 0; i < toks[b].size(); i++) {
+                          int len = 0;
+                          const uint8_t* bytes = Ops::token_text(ctx, toks[b][i], &len);
+                          crispasr_token ct;
+                          ct.id = toks[b][i];
+                          ct.confidence = confs[b][i];
+                          if (bytes && len > 0) {
+                              ct.text.assign((const char*)bytes, (size_t)len);
+                              text.append((const char*)bytes, (size_t)len);
+                          }
+                          seg.tokens.push_back(std::move(ct));
+                      }
+                      const int64_t t0 = t_offset_cs + (int64_t)((double)c * kChunkSamples / kSampleRate * 100.0);
+                      const double dur = (double)std::min(kChunkSamples, n_samples - c * kChunkSamples) / kSampleRate;
+                      seg.t0 = t0;
+                      seg.t1 = t0 + (int64_t)(dur * 100.0);
+                      seg.text = text;
+                      while (!seg.text.empty() && (seg.text.front() == ' ' || seg.text.front() == '\n'))
+                          seg.text.erase(seg.text.begin());
+                      if (!seg.text.empty() || !seg.tokens.empty())
+                          out.push_back(std::move(seg));
+                  }
+              }
+              free(text_embeds);
+              return out;
+          }
+          '''
+          p = 'src/voxtral.cpp'
+          s = open(p).read()
+
+          a = """    bool view_kv = false;
+          };"""
+          b = """    bool view_kv = false;
+
+              // CRISPASR_VOXTRAL_BATCH: independent chunk slots decoded in one graph.
+              ggml_context* bkv_ctx = nullptr;
+              ggml_backend_buffer_t bkv_buf = nullptr;
+              ggml_tensor* bkv_k = nullptr;
+              ggml_tensor* bkv_v = nullptr;
+              int bkv_max_ctx = 0;
+              int bkv_slots = 0;
+          };"""
+          assert s.count(a) == 1, 'struct %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          a = """    voxtral_kv_release(ctx);
+              if (ctx->fused_buf)"""
+          b = """    voxtral_kv_release(ctx);
+              voxtral_bkv_release(ctx);
+              if (ctx->fused_buf)"""
+          assert s.count(a) == 1, 'free %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          a = "static void voxtral_kv_release(voxtral_context* ctx) {"
+          b = "static void voxtral_bkv_release(voxtral_context* ctx);\n\nstatic void voxtral_kv_release(voxtral_context* ctx) {"
+          assert s.count(a) == 1, 'release %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          a = 'extern "C" float* voxtral_run_encoder(voxtral_context* ctx, const float* mel_features, int n_mels, int T_mel,'
+          assert s.count(a) == 1, 'enc %d' % s.count(a)
+          s = s.replace(a, BLOCK + a, 1)
+          open(p, 'w').write(s)
+
+          h = 'src/voxtral.h'
+          s = open(h).read()
+          a = "// Run the Llama 3 LLM forward (text-only, no audio injection, no KV cache)."
+          b = """// Batched decode (CRISPASR_VOXTRAL_BATCH): allocate `n_slots` KV slots of
+          // `max_ctx` positions, copy a prefilled single-sequence KV into a slot, and
+          // run one T==1 step for `n_seq` sequences at position `n_past`.
+          // voxtral_run_llm_kv_batch returns (vocab, n_seq) logits, sequence-major.
+          int voxtral_kv_init_batch(struct voxtral_context* ctx, int n_slots, int max_ctx);
+          int voxtral_kv_copy_to_slot(struct voxtral_context* ctx, int slot, int n_tokens);
+          float* voxtral_run_llm_kv_batch(struct voxtral_context* ctx, const float* inputs_embeds, int n_tokens, int n_past,
+                                          int n_seq, int* out_vocab_size);
+
+          // Run the Llama 3 LLM forward (text-only, no audio injection, no KV cache)."""
+          assert s.count(a) == 1, 'hdr %d' % s.count(a)
+          open(h, 'w').write(s.replace(a, b, 1))
+
+          p = 'examples/cli/crispasr_llm_pipeline.h'
+          s = open(p).read()
+          assert 'crispasr_run_voxtral_style_pipeline_batched' not in s, 'pipeline already has batch'
+          open(p, 'w').write(s.rstrip('\n') + '\n' + PIPE)
+
+          p = 'examples/cli/crispasr_backend_voxtral.cpp'
+          s = open(p).read()
+          a = "    static const uint8_t* token_text(CtxT* ctx, int id, int* out_len) { return voxtral_token_text(ctx, id, out_len); }"
+          b = a + """
+              static bool kv_init_batch(CtxT* ctx, int n_slots, int max_ctx) { return voxtral_kv_init_batch(ctx, n_slots, max_ctx); }
+              static bool kv_copy_to_slot(CtxT* ctx, int slot, int n_tokens) { return voxtral_kv_copy_to_slot(ctx, slot, n_tokens); }
+              static float* run_llm_kv_batch(CtxT* ctx, const float* embeds, int n_tokens, int n_past, int n_seq,
+                                             int* out_vocab) {
+                  return voxtral_run_llm_kv_batch(ctx, embeds, n_tokens, n_past, n_seq, out_vocab);
+              }"""
+          assert s.count(a) == 1, 'ops %d' % s.count(a)
+          s = s.replace(a, b, 1)
+          a = """        return crispasr_run_voxtral_style_pipeline_streamed<VoxtralOps>(ctx_, samples, n_samples, t_offset_cs, params);
+              }"""
+          b = """        if (n_samples > 30 * 16000) {
+                      const char* be = std::getenv("CRISPASR_VOXTRAL_BATCH");
+                      const int bn = (be && *be) ? std::atoi(be) : 0;
+                      if (bn >= 2 && params.temperature <= 0.0f && params.beam_size <= 1 && !params.translate &&
+                          params.ask.empty() && params.hotwords.empty() && params.frequency_penalty == 0.0f) {
+                          auto r = crispasr_run_voxtral_style_pipeline_batched<VoxtralOps>(ctx_, samples, n_samples, t_offset_cs,
+                                                                                           params, bn);
+                          if (!r.empty())
+                              return r;
+                      }
+                  }
+                  return crispasr_run_voxtral_style_pipeline_streamed<VoxtralOps>(ctx_, samples, n_samples, t_offset_cs, params);
+              }"""
+          assert s.count(a) == 1, 'dispatch %d' % s.count(a)
+          open(p, 'w').write(s.replace(a, b, 1))
+          print('batch decode inline edits ok')
+          PY
+          grep -q 'CRISPASR_VOXTRAL_BATCH' src/voxtral.cpp
+          grep -q 'voxtral_run_llm_kv_batch' src/voxtral.cpp
+          grep -q 'crispasr_run_voxtral_style_pipeline_batched' examples/cli/crispasr_llm_pipeline.h
+          grep -q 'voxtral_kv_copy_to_slot' src/voxtral.cpp
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
