@@ -1492,6 +1492,182 @@ jobs:
           print('batch overlap + lcs ok')
           PY
           grep -q 'CRISPASR_VOXTRAL_BATCH_OVERLAP' examples/cli/crispasr_llm_pipeline.h
+      - name: Apply batch word-level overlap stitch + sentence re-split (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = 'examples/cli/crispasr_llm_pipeline.h'
+          s = open(p).read()
+          a = "    std::vector<std::vector<crispasr_segment>> per_slice(n_chunks);\n"
+          b = "    std::vector<std::string> chunk_texts(n_chunks);\n"
+          assert s.count(a) == 1, 'decl %d' % s.count(a)
+          s = s.replace(a, b, 1)
+          i0 = s.index("        // ---- detokenize ----")
+          i1 = s.index("    free(text_embeds);\n    return out;\n}", i0)
+          NEW = r'''        // ---- detokenize ----
+                  for (int b = 0; b < nseq; b++) {
+                      const int c = g + b;
+                      std::string text;
+                      for (size_t i = 0; i < toks[b].size(); i++) {
+                          int len = 0;
+                          const uint8_t* bytes = Ops::token_text(ctx, toks[b][i], &len);
+                          if (bytes && len > 0)
+                              text.append((const char*)bytes, (size_t)len);
+                      }
+                      while (!text.empty() && (text.front() == ' ' || text.front() == '\n'))
+                          text.erase(text.begin());
+                      chunk_texts[c] = std::move(text);
+                  }
+              }
+              // ---- stitch chunks: word-level overlap removal, then sentence re-split ----
+              // Token-id LCS is too brittle here: the model words the shared 5 s
+              // differently on each side ("Yeah." vs "Yeah good"), so token matches
+              // often fall below the threshold and duplicate phrases survive. Match
+              // words instead, ignoring case and punctuation, and only peel a suffix
+              // of the previous chunk that is also a prefix of the next one.
+              auto norm_word = [](const std::string& w) {
+                  std::string r;
+                  for (char ch : w) {
+                      const unsigned char u = (unsigned char)ch;
+                      if (std::isalnum(u))
+                          r.push_back((char)std::tolower(u));
+                  }
+                  return r;
+              };
+              auto split_words = [](const std::string& s) {
+                  std::vector<std::string> w;
+                  std::string cur;
+                  for (char ch : s) {
+                      if (ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r') {
+                          if (!cur.empty()) {
+                              w.push_back(cur);
+                              cur.clear();
+                          }
+                      } else {
+                          cur.push_back(ch);
+                      }
+                  }
+                  if (!cur.empty())
+                      w.push_back(cur);
+                  return w;
+              };
+              const int kMaxOverlapWords = 18;
+              std::vector<std::vector<std::string>> kept_words(n_chunks);
+              for (int c = 0; c < n_chunks; c++) {
+                  auto cur = split_words(chunk_texts[c]);
+                  int drop = 0;
+                  if (c > 0 && overlap_s > 0 && !kept_words[c - 1].empty() && !cur.empty()) {
+                      const auto& prev = kept_words[c - 1];
+                      const int lim = std::min({kMaxOverlapWords, (int)prev.size(), (int)cur.size()});
+                      for (int k = lim; k >= 1; k--) {
+                          bool ok = true;
+                          for (int i = 0; i < k; i++) {
+                              const std::string wa = norm_word(prev[prev.size() - (size_t)k + (size_t)i]);
+                              const std::string wb = norm_word(cur[(size_t)i]);
+                              if (wa.empty() || wa != wb) {
+                                  ok = false;
+                                  break;
+                              }
+                          }
+                          // A single shared word is too weak unless it is distinctive.
+                          if (ok && (k >= 2 || norm_word(cur[0]).size() >= 5)) {
+                              drop = k;
+                              break;
+                          }
+                      }
+                  }
+                  kept_words[c].assign(cur.begin() + drop, cur.end());
+                  if (!params.no_prints && c > 0)
+                      fprintf(stderr, "crispasr[%s][batch]: chunk %d dropped %d overlap words\n", BE, c, drop);
+              }
+              struct WordTime {
+                  std::string w;
+                  double t;
+              };
+              std::vector<WordTime> stream;
+              for (int c = 0; c < n_chunks; c++) {
+                  const auto all = split_words(chunk_texts[c]);
+                  const int m = (int)all.size();
+                  const int dropped = m - (int)kept_words[c].size();
+                  const double cs = (double)chunk_starts[c] / kSampleRate;
+                  const double dur = (double)std::min(kChunkSamples, n_samples - chunk_starts[c]) / kSampleRate;
+                  for (int j = 0; j < (int)kept_words[c].size(); j++) {
+                      const double t = cs + dur * ((double)(dropped + j) / (double)std::max(1, m));
+                      stream.push_back({kept_words[c][j], t});
+                  }
+              }
+              auto ends_sentence = [](const std::string& w) {
+                  for (int i = (int)w.size() - 1; i >= 0; i--) {
+                      const char ch = w[(size_t)i];
+                      if (ch == '"' || ch == '\'' || ch == ')' || ch == ']')
+                          continue;
+                      return ch == '.' || ch == '?' || ch == '!';
+                  }
+                  return false;
+              };
+              const int max_line_chars = 88;
+              const bool resplit = [] {
+                  const char* e = std::getenv("CRISPASR_VOXTRAL_BATCH_RESPLIT");
+                  return !(e && *e && std::atoi(e) == 0);
+              }();
+              if (!resplit) {
+                  // One line per 30 s chunk (previous behaviour, kept as an escape hatch).
+                  for (int c = 0; c < n_chunks; c++) {
+                      std::string text;
+                      for (const auto& w : kept_words[c]) {
+                          if (!text.empty()) text += ' ';
+                          text += w;
+                      }
+                      if (text.empty()) continue;
+                      crispasr_segment seg;
+                      seg.text = text;
+                      seg.t0 = t_offset_cs + (int64_t)((double)chunk_starts[c] / kSampleRate * 100.0);
+                      seg.t1 = seg.t0 + (int64_t)(std::min(kChunkSamples, n_samples - chunk_starts[c]) / (double)kSampleRate * 100.0);
+                      out.push_back(std::move(seg));
+                  }
+              } else {
+                  size_t i = 0;
+                  while (i < stream.size()) {
+                      std::string line = stream[i].w;
+                      const double t0 = stream[i].t;
+                      size_t j = i + 1;
+                      while (j < stream.size()) {
+                          const int chars = (int)line.size() + 1 + (int)stream[j].w.size();
+                          const double span = stream[j].t - t0;
+                          if (chars > max_line_chars || span > 10.0)
+                              break;
+                          line += ' ';
+                          line += stream[j].w;
+                          const bool sent = ends_sentence(stream[j].w);
+                          j++;
+                          if (sent && (line.size() >= 24 || (int)(j - i) >= 5))
+                              break;
+                      }
+                      double t1 = (j < stream.size()) ? stream[j].t : stream.back().t + 0.6;
+                      if (t1 <= t0)
+                          t1 = t0 + 0.4;
+                      crispasr_segment seg;
+                      seg.text = line;
+                      seg.t0 = t_offset_cs + (int64_t)(t0 * 100.0);
+                      seg.t1 = t_offset_cs + (int64_t)(t1 * 100.0);
+                      out.push_back(std::move(seg));
+                      i = j;
+                  }
+              }
+          '''
+          s = s[:i0] + NEW + s[i1:]
+          if "#include <cctype>" not in s:
+              s = s.replace("#include <cstdio>", "#include <cctype>\n#include <cstdio>", 1)
+          open(p, 'w').write(s)
+          print('batch stitch ok')
+          a2 = "        if (params.max_new_tokens > v) v = params.max_new_tokens;\n"
+          b2 = "        if (params.max_new_tokens > 0 && params.max_new_tokens < v) v = params.max_new_tokens;\n"
+          assert s.count(a2) == 1, 'maxnew %d' % s.count(a2)
+          s = s.replace(a2, b2, 1)
+          open(p, 'w').write(s)
+          print('maxnew cap fixed')
+          PY
+          grep -q 'CRISPASR_VOXTRAL_BATCH_RESPLIT' examples/cli/crispasr_llm_pipeline.h
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
