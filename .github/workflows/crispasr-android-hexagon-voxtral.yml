@@ -584,6 +584,60 @@ jobs:
           grep -q 'audio.conv.1.weight' ggml/src/ggml-hexagon/ggml-hexagon.cpp
           git -C ggml diff --stat
 
+      - name: Apply quiet-by-default diagnostics (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+
+          def patch(path, pairs):
+              s = open(path).read()
+              for i, (a, b) in enumerate(pairs):
+                  n = s.count(a)
+                  if n != 1:
+                      sys.exit('%s anchor %d matched %d' % (path, i, n))
+                  s = s.replace(a, b, 1)
+              open(path, 'w').write(s)
+
+          G = 'ggml/src/ggml-hexagon/ggml-hexagon.cpp'
+          patch(G, [
+              ('#include "htp-drv.h"\n',
+               '#include "htp-drv.h"\n\nstatic inline bool hex_diag_enabled() {\n    const char * e = getenv("CRISPASR_VOXTRAL_PROBE");\n    return e && e[0] && e[0] != \'0\';\n}\n'),
+              ('        fprintf(stderr, "ggml-hex: rt-repack graph: %d tensors, %.1f MB, %.1f ms\\n", n_rep, rep_bytes / 1048576.0, ms);',
+               '        if (hex_diag_enabled()) fprintf(stderr, "ggml-hex: rt-repack graph: %d tensors, %.1f MB, %.1f ms\\n", n_rep, rep_bytes / 1048576.0, ms);'),
+              ('        fprintf(stderr, "ggml-hex: async-repack: %d tensors, %.1f MB, %.1f ms\\n", n, bytes / 1048576.0, ms);',
+               '        if (hex_diag_enabled()) fprintf(stderr, "ggml-hex: async-repack: %d tensors, %.1f MB, %.1f ms\\n", n, bytes / 1048576.0, ms);'),
+              ('        if (!cache_hit || ms > 100.0)\n            fprintf(stderr, "ggml-hex: graph-compute %d nodes: %.1f ms (%s)\\n", graph->n_nodes, ms, cache_hit ? "cached" : "cold");',
+               '        if (hex_diag_enabled() && (!cache_hit || ms > 100.0))\n            fprintf(stderr, "ggml-hex: graph-compute %d nodes: %.1f ms (%s)\\n", graph->n_nodes, ms, cache_hit ? "cached" : "cold");'),
+          ])
+
+          L = 'src/core/gguf_loader.cpp'
+          patch(L, [
+              ('#include "core/q5_to_q8.h"\n',
+               '#include "core/q5_to_q8.h"\n\nstatic inline bool cg_diag_enabled() {\n    const char * e = std::getenv("CRISPASR_VOXTRAL_PROBE");\n    return e && e[0] && e[0] != \'0\';\n}\n'),
+              ('    fprintf(stderr, "core_gguf: weight buffer alloc %.1f ms\\n",\n            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_al0).count());',
+               '    if (cg_diag_enabled()) fprintf(stderr, "core_gguf: weight buffer alloc %.1f ms\\n",\n            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_al0).count());'),
+              ('            if (tot_b > (32u << 20))',
+               '            if (cg_diag_enabled() && tot_b > (32u << 20))'),
+              ('            fprintf(stderr, "core_gguf: kept gguf mmap for deferred tiled repack\\n");',
+               '            if (cg_diag_enabled()) fprintf(stderr, "core_gguf: kept gguf mmap for deferred tiled repack\\n");'),
+          ])
+
+          V = 'src/voxtral.cpp'
+          patch(V, [
+              ('    if (!_e || _e[0] != \'0\') fprintf(stderr, "voxtral_probe: +%8.1f ms  %s\\n", vx_probe_ms(), tag); } while (0)',
+               '    if (_e && _e[0] && _e[0] != \'0\') fprintf(stderr, "voxtral_probe: +%8.1f ms  %s\\n", vx_probe_ms(), tag); } while (0)'),
+              ('        fprintf(stderr, "voxtral: prefetch repack %zu LLM tensors on CPU (overlaps encoder)\\n", ts.size());',
+               '        if (const char * _de = getenv("CRISPASR_VOXTRAL_PROBE"); _de && _de[0] && _de[0] != \'0\')\n            fprintf(stderr, "voxtral: prefetch repack %zu LLM tensors on CPU (overlaps encoder)\\n", ts.size());'),
+          ])
+
+          print('quiet diagnostics edits ok')
+          PY
+          grep -q 'hex_diag_enabled' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          grep -q 'cg_diag_enabled' src/core/gguf_loader.cpp
+          grep -q '_e && _e\[0\] && _e\[0\]' src/voxtral.cpp
+          git -C ggml diff --stat
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
