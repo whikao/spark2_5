@@ -345,6 +345,111 @@ jobs:
           grep -q 'voxtral_hex_prefetch_weights' src/voxtral.cpp
           git -C ggml diff --stat
 
+      - name: Apply parallel weight copy (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+
+          def patch(path, pairs):
+              s = open(path).read()
+              for i, (a, b) in enumerate(pairs):
+                  n = s.count(a)
+                  if n != 1:
+                      sys.exit('%s anchor %d matched %d' % (path, i, n))
+                  s = s.replace(a, b, 1)
+              open(path, 'w').write(s)
+
+          G = 'ggml/src/ggml-hexagon/ggml-hexagon.cpp'
+
+          hex_fn = '''
+          // Parallel host-side weight copy into the shared (DSP) buffer.
+          extern "C" void ggml_hexagon_parallel_weight_copy(struct ggml_tensor ** ts, const void ** srcs,
+                                                            const size_t * sizes, int n, int n_threads) {
+              if (n <= 0) return;
+              for (int i = 0; i < n; ++i) {
+                  if (ts[i]) ggml_hexagon_tensor_set_flags(ts[i], HTP_TENSOR_WEIGHT);
+              }
+              if (n_threads <= 1 || n == 1) {
+                  for (int i = 0; i < n; ++i) if (ts[i]) memcpy(ts[i]->data, srcs[i], sizes[i]);
+                  return;
+              }
+              if (n_threads > n) n_threads = n;
+              size_t total = 0;
+              for (int i = 0; i < n; ++i) total += sizes[i];
+              const size_t per = total / (size_t) n_threads + 1;
+              std::vector<std::thread> th;
+              int idx = 0;
+              for (int k = 0; k < n_threads; ++k) {
+                  const int begin = idx;
+                  size_t acc = 0;
+                  while (idx < n && (k == n_threads - 1 || acc < per)) { acc += sizes[idx]; idx++; }
+                  const int end = idx;
+                  if (begin >= end) continue;
+                  th.emplace_back([ts, srcs, sizes, begin, end]() {
+                      for (int i = begin; i < end; ++i) if (ts[i]) memcpy(ts[i]->data, srcs[i], sizes[i]);
+                  });
+              }
+              for (auto & t : th) t.join();
+          }
+
+          '''
+
+          patch(G, [
+              ('static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {',
+               hex_fn + 'static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {'),
+          ])
+
+          L = 'src/core/gguf_loader.cpp'
+
+          patch(L, [
+              ('#include <atomic>\n', '#include <atomic>\n#include <chrono>\n'),
+              ('#include "core/q5_to_q8.h"\n',
+               '#include "core/q5_to_q8.h"\n\nextern "C" void ggml_hexagon_parallel_weight_copy(struct ggml_tensor ** ts, const void ** srcs,\n                                                  const size_t * sizes, int n, int n_threads) __attribute__((weak));\n'),
+              ('    out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);\n    if (!out.buf) {\n',
+               '    const auto t_al0 = std::chrono::steady_clock::now();\n    out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);\n    fprintf(stderr, "core_gguf: weight buffer alloc %.1f ms\\n",\n            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_al0).count());\n    if (!out.buf) {\n'),
+              ('        const size_t data_off = gguf_get_data_offset(gctx);\n        for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {\n            out.tensors[ggml_get_name(t)] = t;\n            const int64_t tid = gguf_find_tensor(gctx, ggml_get_name(t));\n            if (tid < 0)\n                continue;\n            const size_t off = gguf_get_tensor_offset(gctx, tid);\n            const size_t nbytes = ggml_nbytes(t);\n            // Bounds check: prevent segfault on truncated GGUF files\n',
+               '        const size_t data_off = gguf_get_data_offset(gctx);\n        std::vector<ggml_tensor*> c_ts;\n        std::vector<const void*> c_src;\n        std::vector<size_t> c_sz;\n        for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {\n            out.tensors[ggml_get_name(t)] = t;\n            const int64_t tid = gguf_find_tensor(gctx, ggml_get_name(t));\n            if (tid < 0)\n                continue;\n            const size_t off = gguf_get_tensor_offset(gctx, tid);\n            const size_t nbytes = ggml_nbytes(t);\n            // Bounds check: prevent segfault on truncated GGUF files\n'),
+          ])
+
+          s = open(L).read()
+          a = '            ggml_backend_tensor_set(t, (const char*)mf.base + data_off + off, 0, nbytes);\n        }\n    }\n'
+          b = '''            c_ts.push_back(t);
+                      c_src.push_back((const char*) mf.base + data_off + off);
+                      c_sz.push_back(nbytes);
+                  }
+                  {
+                      const auto t_cp0 = std::chrono::steady_clock::now();
+                      int n_ct = 8;
+                      if (const char* e = std::getenv("CRISPASR_GGUF_COPY_THREADS")) {
+                          const int v = std::atoi(e);
+                          if (v > 0) n_ct = v;
+                      }
+                      const bool par = (ggml_hexagon_parallel_weight_copy != nullptr) && n_ct > 1;
+                      if (par) {
+                          ggml_hexagon_parallel_weight_copy(c_ts.data(), c_src.data(), c_sz.data(), (int) c_ts.size(), n_ct);
+                      } else {
+                          for (size_t ci = 0; ci < c_ts.size(); ++ci)
+                              ggml_backend_tensor_set(c_ts[ci], c_src[ci], 0, c_sz[ci]);
+                      }
+                      size_t tot_b = 0;
+                      for (size_t cs : c_sz) tot_b += cs;
+                      const double cp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cp0).count();
+                      if (tot_b > (32u << 20))
+                          fprintf(stderr, "core_gguf: weight copy %.0f MB in %.1f ms (%d threads)\\n", tot_b / 1048576.0, cp_ms,
+                                  par ? n_ct : 1);
+                  }
+              }
+          '''
+          if s.count(a) != 2:
+              sys.exit('copy anchor matched %d' % s.count(a))
+          open(L, 'w').write(s.replace(a, b, 1))
+          print('weight copy edits ok')
+          PY
+          grep -q 'ggml_hexagon_parallel_weight_copy' src/core/gguf_loader.cpp
+          grep -q 'weight copy %' src/core/gguf_loader.cpp
+          git -C ggml diff --stat
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
