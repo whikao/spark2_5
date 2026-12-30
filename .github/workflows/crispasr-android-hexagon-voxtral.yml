@@ -1246,6 +1246,41 @@ jobs:
                       seg.text = text;
                       while (!seg.text.empty() && (seg.text.front() == ' ' || seg.text.front() == '\n'))
                           seg.text.erase(seg.text.begin());
+                      // strip model-emitted [hh:mm:ss] marker tokens (e.g. "[00:30:00]")
+                      {
+                          std::string clean;
+                          clean.reserve(seg.text.size());
+                          for (size_t i = 0; i < seg.text.size();) {
+                              if (seg.text[i] == '[') {
+                                  size_t j = i + 1;
+                                  int nd = 0, nc = 0;
+                                  while (j < seg.text.size() &&
+                                         ((seg.text[j] >= '0' && seg.text[j] <= '9') || seg.text[j] == ':')) {
+                                      if (seg.text[j] == ':')
+                                          nc++;
+                                      else
+                                          nd++;
+                                      j++;
+                                  }
+                                  if (j < seg.text.size() && seg.text[j] == ']' && nc == 2 && nd >= 3) {
+                                      i = j + 1;
+                                      continue;
+                                  }
+                              }
+                              clean.push_back(seg.text[i++]);
+                          }
+                          seg.text = clean;
+                          while (!seg.text.empty() && (seg.text.front() == ' ' || seg.text.front() == '\n'))
+                              seg.text.erase(seg.text.begin());
+                          while (!seg.text.empty() && (seg.text.back() == ' ' || seg.text.back() == '\n'))
+                              seg.text.pop_back();
+                          for (size_t i = 0; i + 1 < seg.text.size();) {
+                              if (seg.text[i] == ' ' && seg.text[i + 1] == ' ')
+                                  seg.text.erase(i, 1);
+                              else
+                                  i++;
+                          }
+                      }
                       if (!seg.text.empty() || !seg.tokens.empty())
                           out.push_back(std::move(seg));
                   }
