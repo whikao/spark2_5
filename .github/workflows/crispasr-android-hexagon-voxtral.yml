@@ -450,6 +450,124 @@ jobs:
           grep -q 'weight copy %' src/core/gguf_loader.cpp
           git -C ggml diff --stat
 
+      - name: Apply direct-from-gguf tiled repack (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+
+          def patch(path, pairs):
+              s = open(path).read()
+              for i, (a, b) in enumerate(pairs):
+                  n = s.count(a)
+                  if n != 1:
+                      sys.exit('%s anchor %d matched %d' % (path, i, n))
+                  s = s.replace(a, b, 1)
+              open(path, 'w').write(s)
+
+          # ---- ggml-hexagon.cpp ----
+          G = 'ggml/src/ggml-hexagon/ggml-hexagon.cpp'
+
+          a_repack = '''static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
+              if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
+                  return;
+              }
+              HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\\n", sess ? sess->c_name() : "-", htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(tensor));
+              std::vector<uint8_t> raw(ggml_nbytes(tensor));
+              memcpy(raw.data(), tensor->data, raw.size());
+              htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
+              ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+          }
+          '''
+
+          b_repack = '''// Direct-from-mmapped-GGUF repack bookkeeping: lets the loader skip the
+          // host->shared copy for weights that will be tiled anyway, and lets repack
+          // read straight from the (page-cached) GGUF bytes instead of copying the
+          // tensor back out of the shared buffer.
+          static std::mutex g_hex_src_mu;
+          static std::unordered_map<const ggml_tensor *, std::pair<const void *, size_t>> g_hex_src_map;
+
+          extern "C" void ggml_hexagon_register_weight_src(ggml_tensor * t, const void * src, size_t nbytes) {
+              if (!t || !src) return;
+              ggml_hexagon_tensor_set_flags(t, HTP_TENSOR_WEIGHT);
+              std::lock_guard<std::mutex> lk(g_hex_src_mu);
+              g_hex_src_map[t] = std::make_pair(src, nbytes);
+          }
+
+          // Strict whitelist: only Llama/Mistral blocks + lm_head, which are always
+          // pure MUL_MAT weight operands in CrispASR's LLM graphs (never embeddings).
+          extern "C" int ggml_hexagon_defer_weight_copy(const ggml_tensor * t) {
+              if (!t) return 0;
+              const char * e = getenv("CRISPASR_HEX_DEFER_COPY");
+              if (e && e[0] == '0') return 0;
+              const char * n = t->name;
+              if (!n || !n[0]) return 0;
+              if (strcmp(n, "output.weight") == 0) return htp_is_tiled_weight_tensor(t) ? 1 : 0;
+              if (strncmp(n, "blk.", 4) != 0) return 0;
+              const char * dot = strchr(n + 4, '.');
+              if (!dot) return 0;
+              const char * suf = dot + 1;
+              static const char * ok[] = {
+                  "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                  "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+              };
+              int hit = 0;
+              for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); ++i) {
+                  if (strcmp(suf, ok[i]) == 0) { hit = 1; break; }
+              }
+              if (!hit) return 0;
+              return htp_is_tiled_weight_tensor(t) ? 1 : 0;
+          }
+
+          static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
+              if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
+                  return;
+              }
+              const void * direct = nullptr;
+              size_t       direct_sz = 0;
+              {
+                  std::lock_guard<std::mutex> lk(g_hex_src_mu);
+                  auto it = g_hex_src_map.find(tensor);
+                  if (it != g_hex_src_map.end()) {
+                      direct = it->second.first;
+                      direct_sz = it->second.second;
+                      g_hex_src_map.erase(it);
+                  }
+              }
+              if (direct && direct_sz == ggml_nbytes(tensor)) {
+                  HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu (direct from gguf)\\n", sess ? sess->c_name() : "-", htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), direct_sz);
+                  htp_repack_tensor_tiled(tensor, direct, direct_sz);
+                  ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+                  return;
+              }
+              HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\\n", sess ? sess->c_name() : "-", htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(tensor));
+              std::vector<uint8_t> raw(ggml_nbytes(tensor));
+              memcpy(raw.data(), tensor->data, raw.size());
+              htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
+              ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+          }
+          '''
+
+          patch(G, [(a_repack, b_repack)])
+
+          # ---- gguf_loader.cpp ----
+          L = 'src/core/gguf_loader.cpp'
+
+          patch(L, [
+              ('extern "C" void ggml_hexagon_parallel_weight_copy(struct ggml_tensor ** ts, const void ** srcs,\n                                                  const size_t * sizes, int n, int n_threads) __attribute__((weak));\n',
+               'extern "C" void ggml_hexagon_parallel_weight_copy(struct ggml_tensor ** ts, const void ** srcs,\n                                                  const size_t * sizes, int n, int n_threads) __attribute__((weak));\nextern "C" int  ggml_hexagon_defer_weight_copy(const ggml_tensor * t) __attribute__((weak));\nextern "C" void ggml_hexagon_register_weight_src(ggml_tensor * t, const void * src, size_t nbytes) __attribute__((weak));\n'),
+              ('            c_ts.push_back(t);\n            c_src.push_back((const char*) mf.base + data_off + off);\n            c_sz.push_back(nbytes);\n        }\n',
+               '            if (ggml_hexagon_defer_weight_copy && ggml_hexagon_register_weight_src && ggml_hexagon_defer_weight_copy(t)) {\n                ggml_hexagon_register_weight_src(t, (const char*) mf.base + data_off + off, nbytes);\n                continue;\n            }\n            c_ts.push_back(t);\n            c_src.push_back((const char*) mf.base + data_off + off);\n            c_sz.push_back(nbytes);\n        }\n'),
+              ('            int n_ct = 8;\n',
+               '            int n_ct = 1;\n'),
+          ])
+
+          print('direct repack edits ok')
+          PY
+          grep -q 'ggml_hexagon_defer_weight_copy' src/core/gguf_loader.cpp
+          grep -q 'direct from gguf' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          git -C ggml diff --stat
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
