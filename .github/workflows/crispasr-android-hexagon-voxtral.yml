@@ -1347,6 +1347,255 @@ jobs:
           grep -q 'crispasr_run_voxtral_style_pipeline_batched' examples/cli/crispasr_llm_pipeline.h
           grep -q 'voxtral_kv_copy_to_slot' src/voxtral.cpp
           grep -q 'CRISPASR_VOXTRAL_BATCH_MAXNEW' examples/cli/crispasr_llm_pipeline.h
+      - name: Apply batched prefill (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = 'src/voxtral.cpp'
+          s = open(p).read()
+          NEW = r'''// ===========================================================================
+          // Batched prefill: T prompt tokens x n_seq chunks in one graph, K/V written
+          // straight into batch KV slots [slot_base, slot_base + n_seq) and attended via
+          // flash_attn_ext with a causal F16 mask. Same math as the single-sequence
+          // prefill. Only the last position's logits are computed.
+          // ===========================================================================
+          static ggml_cgraph* voxtral_build_graph_llm_kv_prefill_batch(voxtral_context* ctx, int T, int n_seq, int slot_base) {
+              const auto& m = ctx->model;
+              const auto& hp = m.hparams;
+              const int d = (int)hp.llm_d_model, n_q = (int)hp.llm_n_heads, n_kv = (int)hp.llm_n_kv_heads;
+              const int hd = (int)hp.llm_head_dim, nl = (int)hp.llm_n_layers;
+              const int BS = ctx->bkv_slots;
+              const float eps = hp.llm_rms_eps, theta = hp.llm_rope_theta, scale = 1.0f / std::sqrt((float)hd);
+              GGML_ASSERT(ctx->bkv_k && ctx->bkv_v && T <= ctx->bkv_max_ctx && slot_base + n_seq <= BS);
+
+              ggml_init_params ip = {ctx->compute_meta.size(), ctx->compute_meta.data(), true};
+              ggml_context* ctx0 = ggml_init(ip);
+              ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 8192, false);
+
+              ggml_tensor* embeds = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, d, T, n_seq);
+              ggml_set_name(embeds, "inputs_embeds");
+              ggml_set_input(embeds);
+              ggml_tensor* positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, T);
+              ggml_set_name(positions, "positions");
+              ggml_set_input(positions);
+              ggml_tensor* cmask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, T, T);
+              ggml_set_name(cmask, "causal_mask");
+              ggml_set_input(cmask);
+
+              ggml_tensor* cur = embeds;
+              for (int il = 0; il < nl; il++) {
+                  const auto& b = m.llm.blocks[il];
+                  ggml_tensor* residual = cur;
+                  ggml_tensor* x = ggml_mul(ctx0, ggml_rms_norm(ctx0, cur, eps), b.attn_norm_w);
+                  ggml_tensor* Q = ggml_reshape_4d(ctx0, ggml_mul_mat(ctx0, b.attn_q_w, x), hd, n_q, T, n_seq);
+                  ggml_tensor* K = ggml_reshape_4d(ctx0, ggml_mul_mat(ctx0, b.attn_k_w, x), hd, n_kv, T, n_seq);
+                  ggml_tensor* V = ggml_reshape_4d(ctx0, ggml_mul_mat(ctx0, b.attn_v_w, x), hd, n_kv, T, n_seq);
+                  Q = ggml_rope_ext(ctx0, Q, positions, nullptr, hd, GGML_ROPE_TYPE_NEOX, (int)hp.llm_max_pos, theta, 1.f, 0.f,
+                                    1.f, 32.f, 1.f);
+                  K = ggml_rope_ext(ctx0, K, positions, nullptr, hd, GGML_ROPE_TYPE_NEOX, (int)hp.llm_max_pos, theta, 1.f, 0.f,
+                                    1.f, 32.f, 1.f);
+                  const size_t loff = (size_t)il * BS * ctx->bkv_k->nb[3] + (size_t)slot_base * ctx->bkv_k->nb[3];
+                  ggml_tensor* kw = ggml_view_4d(ctx0, ctx->bkv_k, hd, T, n_kv, n_seq, ctx->bkv_k->nb[1], ctx->bkv_k->nb[2],
+                                                 ctx->bkv_k->nb[3], loff);
+                  ggml_tensor* vw = ggml_view_4d(ctx0, ctx->bkv_v, hd, T, n_kv, n_seq, ctx->bkv_v->nb[1], ctx->bkv_v->nb[2],
+                                                 ctx->bkv_v->nb[3], loff);
+                  ggml_tensor* kc = ggml_cpy(ctx0, ggml_permute(ctx0, K, 0, 2, 1, 3), kw);
+                  ggml_tensor* vc = ggml_cpy(ctx0, ggml_permute(ctx0, V, 0, 2, 1, 3), vw);
+                  ggml_build_forward_expand(gf, kc);
+                  ggml_build_forward_expand(gf, vc);
+                  ggml_tensor* Kk = ggml_cont(ctx0, ggml_view_4d(ctx0, ctx->bkv_k, hd, T, n_kv, n_seq, ctx->bkv_k->nb[1],
+                                                                 ctx->bkv_k->nb[2], ctx->bkv_k->nb[3], loff));
+                  ggml_tensor* Vv = ggml_cont(ctx0, ggml_view_4d(ctx0, ctx->bkv_v, hd, T, n_kv, n_seq, ctx->bkv_v->nb[1],
+                                                                 ctx->bkv_v->nb[2], ctx->bkv_v->nb[3], loff));
+                  ggml_tensor* a = ggml_flash_attn_ext(ctx0, Q, Kk, Vv, cmask, scale, 0.0f, 0.0f);
+                  a = ggml_reshape_3d(ctx0, a, hd * n_q, T, n_seq);
+                  cur = ggml_add(ctx0, residual, ggml_mul_mat(ctx0, b.attn_output_w, a));
+                  residual = cur;
+                  x = ggml_mul(ctx0, ggml_rms_norm(ctx0, cur, eps), b.ffn_norm_w);
+                  cur = ggml_add(ctx0, residual, core_ffn::swiglu(ctx0, x, b.ffn_gate_w, b.ffn_up_w, b.ffn_down_w));
+              }
+              cur = ggml_mul(ctx0, ggml_rms_norm(ctx0, cur, eps), m.llm.output_norm_w);
+              cur = ggml_view_3d(ctx0, cur, d, 1, n_seq, cur->nb[1], cur->nb[2], (size_t)(T - 1) * cur->nb[1]);
+              cur = ggml_mul_mat(ctx0, m.llm.output_w, cur);
+              ggml_set_name(cur, "logits");
+              ggml_set_output(cur);
+              ggml_build_forward_expand(gf, cur);
+              ggml_free(ctx0);
+              return gf;
+          }
+
+          // Returns (vocab, n_seq) logits, sequence-major. Caller frees.
+          extern "C" float* voxtral_run_llm_kv_prefill_batch(voxtral_context* ctx, const float* inputs_embeds, int T, int n_seq,
+                                                             int slot_base, int* out_vocab_size) {
+              if (!ctx || !inputs_embeds || T < 2 || n_seq < 1 || !ctx->bkv_k)
+                  return nullptr;
+              if (n_seq + slot_base > ctx->bkv_slots || T > ctx->bkv_max_ctx)
+                  return nullptr;
+              const auto& hp = ctx->model.hparams;
+              const int d = (int)hp.llm_d_model, vocab = (int)hp.llm_vocab_size;
+              std::vector<int32_t> pos((size_t)T);
+              for (int i = 0; i < T; i++)
+                  pos[(size_t)i] = i;
+              std::vector<ggml_fp16_t> mask((size_t)T * T);
+              const ggml_fp16_t fz = ggml_fp32_to_fp16(0.0f), fn = ggml_fp32_to_fp16(-INFINITY);
+              for (int iq = 0; iq < T; iq++)
+                  for (int ik = 0; ik < T; ik++)
+                      mask[(size_t)iq * T + ik] = (ik <= iq) ? fz : fn;
+              ggml_cgraph* gf = voxtral_build_graph_llm_kv_prefill_batch(ctx, T, n_seq, slot_base);
+              ggml_backend_sched_reset(ctx->sched);
+              if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
+                  fprintf(stderr, "voxtral: failed to alloc llm_kv_prefill_batch graph\n");
+                  return nullptr;
+              }
+              ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "inputs_embeds"), inputs_embeds, 0,
+                                      (size_t)d * T * n_seq * sizeof(float));
+              ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "positions"), pos.data(), 0, (size_t)T * sizeof(int32_t));
+              ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "causal_mask"), mask.data(), 0,
+                                      (size_t)T * T * sizeof(ggml_fp16_t));
+              if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
+                  fprintf(stderr, "voxtral: llm_kv_prefill_batch graph compute failed\n");
+                  return nullptr;
+              }
+              ggml_tensor* out = ggml_graph_get_tensor(gf, "logits");
+              if (!out)
+                  return nullptr;
+              if (out_vocab_size)
+                  *out_vocab_size = vocab;
+              float* r = (float*)malloc((size_t)vocab * n_seq * sizeof(float));
+              if (!r)
+                  return nullptr;
+              ggml_backend_tensor_get(out, r, 0, (size_t)vocab * n_seq * sizeof(float));
+              return r;
+          }
+
+          '''
+          a = '// Returns (vocab, n_seq) logits, sequence-major columns. Caller frees.\n'
+          assert s.count(a) == 1, 'cpp anchor %d' % s.count(a)
+          assert 'voxtral_run_llm_kv_prefill_batch' not in s
+          s = s.replace(a, NEW + a, 1)
+          open(p, 'w').write(s)
+
+          p = 'src/voxtral.h'
+          s = open(p).read()
+          a = '// Run the Llama 3 LLM forward (text-only, no audio injection, no KV cache).\n'
+          b = '''// Batched prefill: T tokens x n_seq chunks in one graph, K/V written into slots
+          // [slot_base, slot_base + n_seq). Returns (vocab, n_seq) logits, sequence-major.
+          float* voxtral_run_llm_kv_prefill_batch(struct voxtral_context* ctx, const float* inputs_embeds, int T, int n_seq,
+                                                  int slot_base, int* out_vocab_size);
+
+          '''
+          assert s.count(a) == 1, 'hdr anchor %d' % s.count(a)
+          s = s.replace(a, b + a, 1)
+          open(p, 'w').write(s)
+
+          p = 'examples/cli/crispasr_backend_voxtral.cpp'
+          s = open(p).read()
+          a = '''    static float* run_llm_kv_batch(CtxT* ctx, const float* embeds, int n_tokens, int n_past, int n_seq,
+                                             int* out_vocab) {
+                  return voxtral_run_llm_kv_batch(ctx, embeds, n_tokens, n_past, n_seq, out_vocab);
+              }
+          '''
+          b = a + '''    static float* run_llm_kv_prefill_batch(CtxT* ctx, const float* embeds, int T, int n_seq, int slot_base,
+                                                     int* out_vocab) {
+                  return voxtral_run_llm_kv_prefill_batch(ctx, embeds, T, n_seq, slot_base, out_vocab);
+              }
+          '''
+          assert s.count(a) == 1, 'ops anchor %d' % s.count(a)
+          s = s.replace(a, b, 1)
+          open(p, 'w').write(s)
+
+          p = 'examples/cli/crispasr_llm_pipeline.h'
+          s = open(p).read()
+          i0 = s.index('        // ---- prefill each slot on the single-sequence path ----\n')
+          i1 = s.index('        // ---- batched greedy decode ----\n', i0)
+          NEWP = '''        // ---- prefill slots: batched (CRISPASR_VOXTRAL_PREFILL_BATCH), serial fallback ----
+                  auto prefill_serial = [&](int b) {
+                      std::memcpy(embeds.data(), text_embeds, (size_t)T_prompt * (size_t)dim * sizeof(float));
+                      const float* aud = audio_all.data() + (size_t)(g + b) * (size_t)N_enc * (size_t)dim;
+                      for (int i = 0; i < N_enc; i++)
+                          std::memcpy(embeds.data() + (size_t)pad_pos[i] * (size_t)dim, aud + (size_t)i * (size_t)dim,
+                                      (size_t)dim * sizeof(float));
+                      Ops::kv_reset(ctx);
+                      int nt = 0;
+                      float* lg = Ops::run_llm_kv(ctx, embeds.data(), T_prompt, 0, &nt, &vocab);
+                      if (!lg)
+                          return false;
+                      int t = 0;
+                      float best = lg[0];
+                      for (int v = 1; v < vocab; v++)
+                          if (lg[v] > best) {
+                              best = lg[v];
+                              t = v;
+                          }
+                      free(lg);
+                      if (!Ops::kv_copy_to_slot(ctx, b, T_prompt))
+                          return false;
+                      cur[b] = t;
+                      return true;
+                  };
+                  bool pref_done = false;
+                  if (pref_batch > 1) {
+                      std::vector<float> pe_buf;
+                      pref_done = true;
+                      for (int b0 = 0; b0 < nseq; b0 += pref_batch) {
+                          const int s = std::min(pref_batch, nseq - b0);
+                          pe_buf.assign((size_t)T_prompt * (size_t)dim * (size_t)s, 0.0f);
+                          for (int j = 0; j < s; j++) {
+                              float* dst = pe_buf.data() + (size_t)j * (size_t)T_prompt * (size_t)dim;
+                              std::memcpy(dst, text_embeds, (size_t)T_prompt * (size_t)dim * sizeof(float));
+                              const float* aud = audio_all.data() + (size_t)(g + b0 + j) * (size_t)N_enc * (size_t)dim;
+                              for (int i = 0; i < N_enc; i++)
+                                  std::memcpy(dst + (size_t)pad_pos[i] * (size_t)dim, aud + (size_t)i * (size_t)dim,
+                                              (size_t)dim * sizeof(float));
+                          }
+                          int vv = 0;
+                          float* lg = Ops::run_llm_kv_prefill_batch(ctx, pe_buf.data(), T_prompt, s, b0, &vv);
+                          if (!lg) {
+                              fprintf(stderr, "crispasr[%s][batch]: batched prefill failed, falling back to serial\\n", BE);
+                              pref_done = false;
+                              break;
+                          }
+                          vocab = vv;
+                          for (int j = 0; j < s; j++) {
+                              const float* col = lg + (size_t)j * (size_t)vocab;
+                              int t = 0;
+                              float best = col[0];
+                              for (int v = 1; v < vocab; v++)
+                                  if (col[v] > best) {
+                                      best = col[v];
+                                      t = v;
+                                  }
+                              cur[b0 + j] = t;
+                          }
+                          free(lg);
+                      }
+                  }
+                  if (!pref_done) {
+                      for (int b = 0; b < nseq; b++)
+                          if (!prefill_serial(b)) {
+                              free(text_embeds);
+                              return out;
+                          }
+                  }
+          '''
+          s = s[:i0] + NEWP + s[i1:]
+          # read pref_batch once before the chunk loop
+          i = s.index('    for (int g = 0; g < n_chunks; g += batch_n) {')
+          ins = '''    const char* pref_env = std::getenv("CRISPASR_VOXTRAL_PREFILL_BATCH");
+              const int pref_batch = pref_env && *pref_env ? std::atoi(pref_env) : 4;
+              if (!params.no_prints)
+                  fprintf(stderr, "crispasr[%s][batch]: prefill %d seq/sub-batch\\n", BE, pref_batch);
+          '''
+          s = s[:i] + ins + s[i:]
+          assert 'run_llm_kv_prefill_batch' in s and 'prefill_serial' in s
+          open(p, 'w').write(s)
+          print('batched prefill inline edits ok')
+
+          PY
+          grep -q 'voxtral_run_llm_kv_prefill_batch' src/voxtral.cpp
+          grep -q 'voxtral_run_llm_kv_prefill_batch' src/voxtral.h
+          grep -q 'run_llm_kv_prefill_batch' examples/cli/crispasr_llm_pipeline.h
+          grep -q 'CRISPASR_VOXTRAL_PREFILL_BATCH' examples/cli/crispasr_llm_pipeline.h
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
