@@ -1694,6 +1694,224 @@ jobs:
           print("batch silence cut ok")
           PY
           grep -q 'CRISPASR_VOXTRAL_BATCH_SILENCE' examples/cli/crispasr_llm_pipeline.h
+      - name: Apply batch reflow speech-aligned word times + punctuation line split (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+
+          p = 'examples/cli/crispasr_llm_pipeline.h'
+          s = open(p).read()
+          if '#include <cmath>' not in s:
+              a = '#include <cstring>\n'
+              assert s.count(a) == 1, 'inc %d' % s.count(a)
+              s = s.replace(a, '#include <cmath>\n#include <cstring>\n', 1)
+          i0 = s.index('    struct WordTime {')
+          i1 = s.index('    free(text_embeds);\n    return out;\n}', i0)
+          NEW = r'''    struct WordTime {
+                  std::string w;
+                  double t0;
+                  double t1;
+              };
+              std::vector<WordTime> stream;
+              // Post-process (option A): spread each chunk's words over its *voiced*
+              // 50 ms frames instead of uniformly over the whole 30 s window. Chunks
+              // that are mostly silence used to stretch one word over 10-27 s, which
+              // then forced the line splitter to break mid-sentence. Words are also
+              // weighted by character count so long words get proportionally more time.
+              for (int c = 0; c < n_chunks; c++) {
+                  const int cs = chunk_starts[c];
+                  const int clen = chunk_lens[c];
+                  const int frm = kSampleRate / 20; // 50 ms
+                  const int nfrm = std::max(1, (clen + frm - 1) / frm);
+                  std::vector<float> rms((size_t)nfrm, 0.0f);
+                  for (int f = 0; f < nfrm; f++) {
+                      const int a = f * frm;
+                      const int b2 = std::min(clen, a + frm);
+                      double e = 0.0;
+                      int cnt = 0;
+                      for (int i = a; i < b2; i += 4) {
+                          const float v = samples[cs + i];
+                          e += (double)v * (double)v;
+                          cnt++;
+                      }
+                      const float r = (float)std::sqrt(e / (double)std::max(1, cnt));
+                      rms[(size_t)f] = r;
+                  }
+                  std::vector<float> sorted = rms;
+                  std::sort(sorted.begin(), sorted.end());
+                  const float p50 = sorted[(size_t)((nfrm - 1) * 50 / 100)];
+                  const float p85 = sorted[(size_t)((nfrm - 1) * 85 / 100)];
+                  std::vector<float> cum((size_t)nfrm + 1, 0.0f);
+                  const float thr = std::max({1e-4f, 0.12f * p85, 2.5f * p50});
+                  bool any = false;
+                  for (int f = 0; f < nfrm; f++) {
+                      const bool voiced = rms[(size_t)f] >= thr;
+                      any = any || voiced;
+                      cum[(size_t)f + 1] = cum[(size_t)f] + (voiced ? 0.05f : 0.0f);
+                  }
+                  if (!any) {
+                      for (int f = 0; f < nfrm; f++)
+                          cum[(size_t)f + 1] = cum[(size_t)f] + 0.05f;
+                  }
+                  const float total = cum[(size_t)nfrm];
+                  const auto ghost = split_words(chunk_texts[c]);
+                  const int m = (int)ghost.size();
+                  const int dropped = m - (int)kept_words[c].size();
+                  std::vector<float> wc((size_t)m + 1, 0.0f);
+                  for (int j = 0; j < m; j++)
+                      wc[(size_t)j + 1] = wc[(size_t)j] + (float)((int)ghost[(size_t)j].size() + 1);
+                  const float wsum = std::max(1e-3f, wc[(size_t)m]);
+                  auto t_at = [&](float u) {
+                      int f = 0;
+                      while (f + 1 < nfrm && cum[(size_t)f + 1] <= u)
+                          f++;
+                      const float within = std::min(0.05f, std::max(0.0f, u - cum[(size_t)f]));
+                      return (double)cs / (double)kSampleRate + (double)f * 0.05 + (double)within;
+                  };
+                  for (int j = dropped; j < m; j++) {
+                      WordTime wt;
+                      wt.w = ghost[(size_t)j];
+                      wt.t0 = t_at(std::min(total, total * (wc[(size_t)j] / wsum)));
+                      wt.t1 = std::max(wt.t0 + 0.08, t_at(std::min(total, total * (wc[(size_t)j + 1] / wsum))));
+                      stream.push_back(std::move(wt));
+                  }
+              }
+              auto sentence_end_char = [](const std::string& s) {
+                  for (int i = (int)s.size() - 1; i >= 0; i--) {
+                      const char ch = s[(size_t)i];
+                      if (ch == '"' || ch == '\'' || ch == ')' || ch == ']' || ch == ' ')
+                          continue;
+                      return ch == '.' || ch == '?' || ch == '!';
+                  }
+                  return false;
+              };
+              auto ends_sentence = [&](const std::string& w) { return sentence_end_char(w); };
+              auto upper_first = [](std::string& s) {
+                  for (char& ch : s) {
+                      const unsigned char u = (unsigned char)ch;
+                      if (std::isalpha(u)) {
+                          ch = (char)std::toupper(u);
+                          break;
+                      }
+                      if (!std::isspace(u) && ch != '"' && ch != '\'' && ch != '(')
+                          break;
+                  }
+              };
+              auto fix_inner_case = [](std::string& s) {
+                  for (size_t k = 0; k < s.size(); k++) {
+                      const char c = s[k];
+                      if (c != '.' && c != '?' && c != '!')
+                          continue;
+                      size_t ws = k;
+                      while (ws > 0 && s[ws - 1] != ' ' && s[ws - 1] != '"' && s[ws - 1] != '(')
+                          ws--;
+                      bool dotted = false;
+                      for (size_t x = ws; x < k; x++)
+                          if (s[x] == '.')
+                              dotted = true;
+                      if (dotted || k - ws <= 2)
+                          continue;
+                      size_t m = k + 1;
+                      while (m < s.size() && (s[m] == '"' || s[m] == '\'' || s[m] == ')' || s[m] == ']'))
+                          m++;
+                      if (m >= s.size() || s[m] != ' ')
+                          continue;
+                      while (m < s.size() && s[m] == ' ')
+                          m++;
+                      if (m < s.size() && s[m] >= 'a' && s[m] <= 'z')
+                          s[m] = (char)(s[m] - 'a' + 'A');
+                  }
+              };
+              const int max_line_chars = 84;
+              const double max_line_sec = 9.0;
+              const bool resplit = [] {
+                  const char* e = std::getenv("CRISPASR_VOXTRAL_BATCH_RESPLIT");
+                  return !(e && *e && std::atoi(e) == 0);
+              }();
+              if (!resplit) {
+                  // One line per 30 s chunk (previous behaviour, kept as an escape hatch).
+                  for (int c = 0; c < n_chunks; c++) {
+                      std::string text;
+                      for (const auto& w : kept_words[c]) {
+                          if (!text.empty())
+                              text += ' ';
+                          text += w;
+                      }
+                      if (text.empty())
+                          continue;
+                      crispasr_segment seg;
+                      seg.text = text;
+                      seg.t0 = t_offset_cs + (int64_t)((double)chunk_starts[c] / kSampleRate * 100.0);
+                      seg.t1 = seg.t0 + (int64_t)(chunk_lens[c] / (double)kSampleRate * 100.0);
+                      out.push_back(std::move(seg));
+                  }
+              } else {
+                  // Global re-flow over all chunks: prefer sentence ends, then clause
+                  // punctuation, then a hard 84-char / 9 s limit. A very short sentence
+                  // ("Yeah.") is kept on the same line as the sentence that follows it,
+                  // so 30 s chunk seams no longer produce one-word subtitle lines.
+                  std::vector<crispasr_segment> segs;
+                  size_t i = 0;
+                  while (i < stream.size()) {
+                      std::string line = stream[i].w;
+                      const double t0 = stream[i].t0;
+                      size_t j = i + 1;
+                      while (j < stream.size()) {
+                          const int chars = (int)line.size() + 1 + (int)stream[j].w.size();
+                          const double span = stream[j].t1 - t0;
+                          if (chars > max_line_chars || span > max_line_sec)
+                              break;
+                          if (ends_sentence(stream[j - 1].w) && (int)line.size() >= 16)
+                              break;
+                          line += ' ';
+                          line += stream[j].w;
+                          j++;
+                      }
+                      double t1 = stream[j - 1].t1;
+                      if (t1 <= t0 + 0.15)
+                          t1 = t0 + 0.15;
+                      fix_inner_case(line);
+                      crispasr_segment seg;
+                      seg.text = line;
+                      seg.t0 = t_offset_cs + (int64_t)(t0 * 100.0);
+                      seg.t1 = t_offset_cs + (int64_t)(t1 * 100.0);
+                      segs.push_back(std::move(seg));
+                      i = j;
+                  }
+                  // A sentence may only start with a capital letter; a chunk decoded on
+                  // its own often starts mid-sentence in lowercase. Fix the ones that
+                  // begin a new sentence after a seam, leave true continuations alone.
+                  bool prev_sent = true;
+                  for (auto& seg : segs) {
+                      if (prev_sent)
+                          upper_first(seg.text);
+                      prev_sent = sentence_end_char(seg.text);
+                  }
+                  for (size_t k = 1; k < segs.size(); k++) {
+                      if (segs[k].t0 < segs[k - 1].t1) {
+                          int64_t mid = segs[k].t0 - 1;
+                          if (mid < segs[k - 1].t0 + 5)
+                              mid = segs[k - 1].t0 + 5;
+                          segs[k - 1].t1 = mid;
+                      }
+                      if (segs[k].t1 <= segs[k].t0)
+                          segs[k].t1 = segs[k].t0 + 20;
+                  }
+                  if (!params.no_prints)
+                      fprintf(stderr, "crispasr[%s][batch]: reflow -> %zu lines (speech-aligned, %zu words)\n", BE,
+                              segs.size(), stream.size());
+                  for (auto& seg : segs)
+                      out.push_back(std::move(seg));
+              }
+          '''
+          s = s[:i0] + NEW + s[i1:]
+          assert 'fix_inner_case' in s and 'reflow ->' in s
+          open(p, 'w').write(s)
+          print('batch reflow ok')
+          PY
+          grep -q 'reflow ->' examples/cli/crispasr_llm_pipeline.h
+          grep -q 'fix_inner_case' examples/cli/crispasr_llm_pipeline.h
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
