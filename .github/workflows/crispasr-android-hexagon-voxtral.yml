@@ -1378,6 +1378,120 @@ jobs:
           print('batch maxnew + progress ok')
           PY
           grep -q 'CRISPASR_VOXTRAL_BATCH_MAXNEW' examples/cli/crispasr_llm_pipeline.h
+      - name: Apply batch chunk overlap + LCS dedup (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = 'examples/cli/crispasr_llm_pipeline.h'
+          s = open(p).read()
+
+          # 1) overlapping chunk grid: 30 s window, stride 25 s (5 s overlap) by default
+          a = ('    constexpr int kChunkSamples = 30 * kSampleRate;\n'
+               '    const int n_chunks = (n_samples + kChunkSamples - 1) / kChunkSamples;\n')
+          b = ('    constexpr int kChunkSamples = 30 * kSampleRate;\n'
+               '    // Batch chunks overlap so the words at a seam are decoded with context on\n'
+               '    // both sides; the duplicated tail/head is removed by LCS after decoding.\n'
+               '    const int overlap_s = [] {\n'
+               '        const char* e = std::getenv("CRISPASR_VOXTRAL_BATCH_OVERLAP");\n'
+               '        int v = (e && *e) ? std::atoi(e) : 5;\n'
+               '        if (v < 0) v = 0;\n'
+               '        if (v > 10) v = 10;\n'
+               '        return v;\n'
+               '    }();\n'
+               '    const int stride_samples = kChunkSamples - overlap_s * kSampleRate;\n'
+               '    std::vector<int> chunk_starts;\n'
+               '    for (int st = 0; st < n_samples; st += stride_samples) {\n'
+               '        chunk_starts.push_back(st);\n'
+               '        if (st + kChunkSamples >= n_samples)\n'
+               '            break;\n'
+               '    }\n'
+               '    const int n_chunks = (int)chunk_starts.size();\n')
+          assert s.count(a) == 1, 'grid %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          # 2) encoder loop uses the chunk start grid
+          a = ('    std::vector<float> audio_all;\n'
+               '    for (int c = 0; c < n_chunks; c++) {\n        const int start = c * kChunkSamples;\n')
+          b = ('    std::vector<float> audio_all;\n'
+               '    for (int c = 0; c < n_chunks; c++) {\n        const int start = chunk_starts[c];\n')
+          assert s.count(a) == 1, 'enc %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          # 3) collect per-chunk segments so LCS can run across chunks afterwards
+          a = '    for (int g = 0; g < n_chunks; g += batch_n) {\n'
+          b = '    std::vector<std::vector<crispasr_segment>> per_slice(n_chunks);\n' + a
+          assert s.count(a) == 1, 'group %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          a = ('        for (int b = 0; b < nseq; b++) {\n'
+               '            const int c = g + b;\n'
+               '            crispasr_segment seg;\n')
+          b = ('        for (int b = 0; b < nseq; b++) {\n'
+               '            const int c = g + b;\n'
+               '            std::vector<crispasr_segment> segs;\n'
+               '            crispasr_segment seg;\n')
+          assert s.count(a) == 1, 'detok head %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          a = ('            const int64_t t0 = t_offset_cs + (int64_t)((double)c * kChunkSamples / kSampleRate * 100.0);\n'
+               '            const double dur = (double)std::min(kChunkSamples, n_samples - c * kChunkSamples) / kSampleRate;\n')
+          b = ('            const int cstart = chunk_starts[c];\n'
+               '            const int64_t t0 = t_offset_cs + (int64_t)((double)cstart / kSampleRate * 100.0);\n'
+               '            const double dur = (double)std::min(kChunkSamples, n_samples - cstart) / kSampleRate;\n')
+          assert s.count(a) == 1, 'detok time %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          a = ('            if (!seg.text.empty() || !seg.tokens.empty())\n'
+               '                out.push_back(std::move(seg));\n'
+               '        }\n'
+               '    }\n'
+               '    free(text_embeds);\n'
+               '    return out;\n')
+          b = ('            if (!seg.text.empty() || !seg.tokens.empty())\n'
+               '                segs.push_back(std::move(seg));\n'
+               '            per_slice[c] = std::move(segs);\n'
+               '        }\n'
+               '    }\n'
+               '    // Drop the duplicated overlap between neighbouring chunks.\n'
+               '    crispasr_lcs::apply_lcs_chunk_dedup(per_slice, std::max(64, overlap_s * 16), /*min_lcs_length=*/6);\n'
+               '    // After dedup the surviving text of chunk c starts at the end of chunk c-1,\n'
+               '    // so do not let the raw 30 s windows overlap in the SRT timestamps.\n'
+               '    for (int c = 0; c < n_chunks; c++) {\n'
+               '        if (c > 0 && !per_slice[c].empty() && !per_slice[c - 1].empty()) {\n'
+               '            const int64_t prev_end = per_slice[c - 1].back().t1;\n'
+               '            if (per_slice[c].front().t0 < prev_end)\n'
+               '                per_slice[c].front().t0 = prev_end;\n'
+               '        }\n'
+               '        for (auto& sgm : per_slice[c])\n'
+               '            out.push_back(std::move(sgm));\n'
+               '    }\n'
+               '    free(text_embeds);\n'
+               '    return out;\n')
+          assert s.count(a) == 1, 'detok tail %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+
+          # 6) log how many overlap tokens LCS removed
+          a = ("    // Drop the duplicated overlap between neighbouring chunks.\n"
+               "    crispasr_lcs::apply_lcs_chunk_dedup(per_slice, std::max(64, overlap_s * 16), /*min_lcs_length=*/6);\n")
+          b = ("    // Drop the duplicated overlap between neighbouring chunks.\n"
+               "    size_t n_tok_before = 0;\n"
+               "    for (const auto& sl : per_slice)\n"
+               "        for (const auto& sg : sl) n_tok_before += sg.tokens.size();\n"
+               "    crispasr_lcs::apply_lcs_chunk_dedup(per_slice, std::max(64, overlap_s * 16), /*min_lcs_length=*/6);\n"
+               "    size_t n_tok_after = 0;\n"
+               "    for (const auto& sl : per_slice)\n"
+               "        for (const auto& sg : sl) n_tok_after += sg.tokens.size();\n"
+               "    if (!params.no_prints)\n"
+               "        fprintf(stderr, \"crispasr[%s][batch]: overlap %d s, LCS dropped %zu of %zu tokens\\n\", BE, overlap_s,\n"
+               "                n_tok_before - n_tok_after, n_tok_before);\n")
+          assert s.count(a) == 1, 'log anchor %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          open(p, 'w').write(s)
+          print('batch overlap + lcs ok')
+          PY
+          grep -q 'CRISPASR_VOXTRAL_BATCH_OVERLAP' examples/cli/crispasr_llm_pipeline.h
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
