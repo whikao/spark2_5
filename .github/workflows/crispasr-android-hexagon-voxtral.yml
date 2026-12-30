@@ -1335,6 +1335,49 @@ jobs:
           grep -q 'voxtral_run_llm_kv_batch' src/voxtral.cpp
           grep -q 'crispasr_run_voxtral_style_pipeline_batched' examples/cli/crispasr_llm_pipeline.h
           grep -q 'voxtral_kv_copy_to_slot' src/voxtral.cpp
+      - name: Apply batch 30s max_new cap + per-group progress (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          p = 'examples/cli/crispasr_llm_pipeline.h'
+          s = open(p).read()
+
+          a = '#include <cstring>\n'
+          b = '#include <cstring>\n#include <chrono>\n'
+          assert s.count(a) == 1, 'chrono anchor %d' % s.count(a)
+          if '#include <chrono>' not in s:
+              s = s.replace(a, b, 1)
+
+          a = '    const int max_new = std::max(params.max_new_tokens, 512);'
+          b = ('    // 30 s chunks need ~240 tokens at 8 tok/s; 512 was burning 2x the steps per group.\n'
+               '    const int max_new = [&] {\n'
+               '        const char* e = std::getenv("CRISPASR_VOXTRAL_BATCH_MAXNEW");\n'
+               '        int v = (e && *e) ? std::atoi(e) : 256;\n'
+               '        if (v < 32) v = 32;\n'
+               '        if (params.max_new_tokens > v) v = params.max_new_tokens;\n'
+               '        return v;\n'
+               '    }();')
+          assert s.count(a) == 1, 'max_new anchor %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          a = '    for (int g = 0; g < n_chunks; g += batch_n) {\n'
+          b = a + '        const auto t_group = std::chrono::steady_clock::now();\n'
+          assert s.count(a) == 1, 'group anchor %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          a = '        // ---- detokenize ----\n'
+          b = ('            fprintf(stderr, "crispasr[%s][batch]: group %d/%d done in %.1fs (%d chunks)\\n", BE,\n'
+               '                    g / batch_n + 1, (n_chunks + batch_n - 1) / batch_n,\n'
+               '                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_group).count(), nseq);\n'
+               + a)
+          assert s.count(a) == 1, 'detok anchor %d' % s.count(a)
+          s = s.replace(a, b, 1)
+
+          open(p, 'w').write(s)
+          print('batch maxnew + progress ok')
+          PY
+          grep -q 'CRISPASR_VOXTRAL_BATCH_MAXNEW' examples/cli/crispasr_llm_pipeline.h
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
