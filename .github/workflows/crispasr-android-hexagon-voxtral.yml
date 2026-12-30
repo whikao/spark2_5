@@ -638,6 +638,97 @@ jobs:
           grep -q '_e && _e\[0\] && _e\[0\]' src/voxtral.cpp
           git -C ggml diff --stat
 
+      - name: Apply long-form KV budget auto-split (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+
+          p = 'examples/cli/crispasr_llm_pipeline.h'
+          s = open(p).read()
+
+          a1 = "#include <cstdio>\n#include <cstdlib>\n"
+          b1 = "#include <algorithm>\n#include <cstdio>\n#include <cstdlib>\n"
+          assert s.count(a1) == 1, 'include anchor %d' % s.count(a1)
+
+          a2 = """    // ---- Sequential per-chunk encode, concatenate audio_embeds --------------
+              const int n_chunks = (n_samples + kChunkSamples - 1) / kChunkSamples;
+              std::vector<float> audio_embeds_all;
+          """
+          b2 = """    // ---- Sequential per-chunk encode, concatenate audio_embeds --------------
+              const int n_chunks = (n_samples + kChunkSamples - 1) / kChunkSamples;
+
+              // KV budget guard: one LLM pass over 40 min of audio needs 32625 audio
+              // tokens plus the decode budget (53417 tokens total), and f16 GQA KV is
+              // 30*8*128*2*2 = 122880 B/token -> 6.56 GB, above the device HTP
+              // shared-memory ceiling (max_vmem 3.35 GB). Even with zero decode
+              // budget the 32625 prompt tokens alone are 4.0 GB, so a 40 min clip can
+              // never decode in one pass at f16. Split into <= 900 s blocks (each
+              // ~18500 tokens = 2.28 GB) at 30 s-grid boundaries picked at the
+              // quietest point within +/- 60 s, so every encoder window keeps the
+              // original 30 s alignment; only the LLM context restarts at the cut.
+              {
+                  static const bool autosplit = [] {
+                      const char* e = std::getenv("CRISPASR_VOXTRAL_AUTOSPLIT");
+                      return !(e && e[0] == '0');
+                  }();
+                  const int est_seconds = (n_samples + kSampleRate - 1) / kSampleRate;
+                  const int est_tokens = n_chunks * 375 + std::max(512, est_seconds * 8) + 128;
+                  constexpr int kMaxKvTokens = 20000;             // ~2.46 GB f16 KV
+                  constexpr int kSegSamples = 900 * kSampleRate;  // <= 900 s per block
+                  if (autosplit && est_tokens > kMaxKvTokens && n_samples > kSegSamples) {
+                      if (!params.no_prints) {
+                          fprintf(stderr,
+                                  "crispasr[%s][streamed]: kv budget %d tokens exceeds single-pass cap %d; "
+                                  "splitting into <= %d s blocks at quiet 30 s boundaries\\n",
+                                  BE, est_tokens, kMaxKvTokens, kSegSamples / kSampleRate);
+                      }
+                      std::vector<crispasr_segment> merged;
+                      int seg_start = 0;
+                      while (seg_start < n_samples) {
+                          int seg_len = std::min(kSegSamples, n_samples - seg_start);
+                          if (seg_start + seg_len < n_samples) {
+                              const int target = seg_start + seg_len;
+                              int best_cut = target;
+                              double best_e = 1e300;
+                              for (int k = -2; k <= 2; k++) {
+                                  const int cut = target + k * kChunkSamples;
+                                  if (cut <= seg_start + kChunkSamples || cut >= n_samples)
+                                      continue;
+                                  const int w0 = std::max(seg_start, cut - kSampleRate / 2);
+                                  const int w1 = std::min(n_samples, cut + kSampleRate / 2);
+                                  double e = 0.0;
+                                  for (int i = w0; i < w1; i++)
+                                      e += (double)samples[i] * (double)samples[i];
+                                  if (e < best_e) {
+                                      best_e = e;
+                                      best_cut = cut;
+                                  }
+                              }
+                              seg_len = best_cut - seg_start;
+                          }
+                          auto part = crispasr_run_voxtral_style_pipeline_streamed<Ops>(
+                              ctx, samples + seg_start, seg_len,
+                              t_offset_cs + (int64_t)((double)seg_start / (double)kSampleRate * 100.0), params);
+                          for (auto& s : part)
+                              merged.push_back(std::move(s));
+                          seg_start += seg_len;
+                      }
+                      return merged;
+                  }
+              }
+
+              std::vector<float> audio_embeds_all;
+          """
+          assert s.count(a2) == 1, 'loop anchor %d' % s.count(a2)
+
+          s = s.replace(a1, b1, 1).replace(a2, b2, 1)
+          open(p, 'w').write(s)
+          print('autosplit inline edits ok')
+          PY
+          grep -q 'kv budget %d tokens exceeds single-pass cap' examples/cli/crispasr_llm_pipeline.h
+          grep -q 'CRISPASR_VOXTRAL_AUTOSPLIT' examples/cli/crispasr_llm_pipeline.h
+
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
