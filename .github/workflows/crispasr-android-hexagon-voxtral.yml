@@ -152,6 +152,90 @@ jobs:
           grep -q 'rt-repack graph:' ggml/src/ggml-hexagon/ggml-hexagon.cpp
           git -C ggml diff --stat
 
+      - name: Apply startup timing probe (inline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+
+          def patch(path, pairs):
+              s = open(path).read()
+              for i, (a, b) in enumerate(pairs):
+                  n = s.count(a)
+                  if n != 1:
+                      sys.exit('%s anchor %d matched %d' % (path, i, n))
+                  s = s.replace(a, b, 1)
+              open(path, 'w').write(s)
+
+          V = 'src/voxtral.cpp'
+
+          helper = '''// --- startup timing probe (CRISPASR_VOXTRAL_PROBE=0 to silence) ---
+          static double vx_probe_ms() {
+              static const auto t0 = std::chrono::steady_clock::now();
+              return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+          }
+          #define VX_MARK(tag) do { const char * _e = getenv("CRISPASR_VOXTRAL_PROBE"); \\
+              if (!_e || _e[0] != '0') fprintf(stderr, "voxtral_probe: +%8.1f ms  %s\\n", vx_probe_ms(), tag); } while (0)
+
+          '''
+
+          P = []
+          P.append((
+              'extern "C" voxtral_context* voxtral_init_from_file(const char* path, voxtral_context_params params) {\n    voxtral_context* ctx = new voxtral_context();\n',
+              helper + 'extern "C" voxtral_context* voxtral_init_from_file(const char* path, voxtral_context_params params) {\n    VX_MARK("init: enter");\n    voxtral_context* ctx = new voxtral_context();\n'))
+          P.append((
+              '    ctx->view_kv = core_attn::view_kv_enabled(ctx->backend, "CRISPASR_VOXTRAL_VIEW_KV");\n',
+              '    ctx->view_kv = core_attn::view_kv_enabled(ctx->backend, "CRISPASR_VOXTRAL_VIEW_KV");\n    VX_MARK("init: backend ready");\n'))
+          P.append((
+              '        voxtral_free(ctx); // frees the backends this ctx already owns\n        return nullptr;\n    }\n',
+              '        voxtral_free(ctx); // frees the backends this ctx already owns\n        return nullptr;\n    }\n    VX_MARK("init: model loaded");\n'))
+          P.append((
+              '    ctx->compute_meta.resize(ggml_tensor_overhead() * 16384 + ggml_graph_overhead_custom(16384, false));\n',
+              '    ctx->compute_meta.resize(ggml_tensor_overhead() * 16384 + ggml_graph_overhead_custom(16384, false));\n    VX_MARK("init: sched ready");\n'))
+          P.append((
+              '                ctx->model.hparams.llm_vocab_size, ctx->vocab.n_specials, ctx->vocab.n_vocab, ctx->view_kv);\n    }\n    return ctx;\n}',
+              '                ctx->model.hparams.llm_vocab_size, ctx->vocab.n_specials, ctx->vocab.n_vocab, ctx->view_kv);\n    }\n    VX_MARK("init: done");\n    return ctx;\n}'))
+          P.append((
+              '    ctx->kv_max_ctx = max_ctx;\n    ctx->kv_n_used = 0;\n',
+              '    ctx->kv_max_ctx = max_ctx;\n    ctx->kv_n_used = 0;\n    VX_MARK("kv: allocated");\n'))
+          P.append((
+              '        gf = voxtral_build_graph_encoder(ctx, ctx->cached_enc_ctx);\n        ctx->cached_enc_gf = gf;\n    }\n',
+              '        gf = voxtral_build_graph_encoder(ctx, ctx->cached_enc_ctx);\n        ctx->cached_enc_gf = gf;\n    }\n    VX_MARK("enc: graph built");\n'))
+          P.append((
+              '        fprintf(stderr, "voxtral: failed to alloc encoder graph\\n");\n        return nullptr;\n    }\n',
+              '        fprintf(stderr, "voxtral: failed to alloc encoder graph\\n");\n        return nullptr;\n    }\n    VX_MARK("enc: graph alloc");\n'))
+          P.append((
+              '        fprintf(stderr, "voxtral: encoder graph compute failed\\n");\n        return nullptr;\n    }\n',
+              '        fprintf(stderr, "voxtral: encoder graph compute failed\\n");\n        return nullptr;\n    }\n    VX_MARK("enc: compute done");\n'))
+          P.append((
+              '        fprintf(stderr, "voxtral: failed to alloc llm graph\\n");\n        return nullptr;\n    }\n',
+              '        fprintf(stderr, "voxtral: failed to alloc llm graph\\n");\n        return nullptr;\n    }\n    VX_MARK("llm: graph alloc");\n'))
+          P.append((
+              '        fprintf(stderr, "voxtral: llm graph compute failed\\n");\n        return nullptr;\n    }\n',
+              '        fprintf(stderr, "voxtral: llm graph compute failed\\n");\n        return nullptr;\n    }\n    VX_MARK("llm: compute done");\n'))
+          P.append((
+              'extern "C" void voxtral_free(voxtral_context* ctx) {\n    if (!ctx)\n        return;\n',
+              'extern "C" void voxtral_free(voxtral_context* ctx) {\n    if (!ctx)\n        return;\n    VX_MARK("free: enter");\n'))
+          P.append((
+              '    if (ctx->backend)\n        ggml_backend_free(ctx->backend);\n    delete ctx;\n}',
+              '    if (ctx->backend)\n        ggml_backend_free(ctx->backend);\n    delete ctx;\n    VX_MARK("free: done");\n}'))
+
+          patch(V, P)
+
+          G = 'ggml/src/ggml-hexagon/ggml-hexagon.cpp'
+          patch(G, [
+              ('    const std::vector<htp_opnode> * nodes_ptr = nullptr;\n    std::vector<htp_opnode> computed_nodes;\n',
+               '    const auto t_gc0 = std::chrono::steady_clock::now();\n\n    const std::vector<htp_opnode> * nodes_ptr = nullptr;\n    std::vector<htp_opnode> computed_nodes;\n'),
+              ('    for (const auto & node : *nodes_ptr) {\n        sess->enqueue_op(node);\n    }\n\n    if (sess->last_error > HTP_STATUS_OK) {\n        return GGML_STATUS_FAILED;\n    }\n\n    return GGML_STATUS_SUCCESS;\n}',
+               '    for (const auto & node : *nodes_ptr) {\n        sess->enqueue_op(node);\n    }\n\n    if (sess->last_error > HTP_STATUS_OK) {\n        return GGML_STATUS_FAILED;\n    }\n\n    {\n        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_gc0).count();\n        if (!cache_hit || ms > 100.0)\n            fprintf(stderr, "ggml-hex: graph-compute %d nodes: %.1f ms (%s)\\n", graph->n_nodes, ms, cache_hit ? "cached" : "cold");\n    }\n\n    return GGML_STATUS_SUCCESS;\n}'),
+          ])
+
+          print('startup probe edits ok')
+          PY
+          grep -q 'voxtral_probe:' src/voxtral.cpp
+          grep -q 'graph-compute %d nodes' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          git -C ggml diff --stat
+
       - name: Apply hexagon async repack prefetch (inline)
         run: |
           set -euo pipefail
