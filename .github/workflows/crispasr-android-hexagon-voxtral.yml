@@ -1109,7 +1109,14 @@ jobs:
                   if (ids[i] == Ops::audio_pad_id)
                       pad_pos.push_back(i);
 
-              const int max_new = std::max(params.max_new_tokens, 512);
+              const int max_new = [&] {
+                  const char* e = std::getenv("CRISPASR_VOXTRAL_BATCH_MAXNEW");
+                  int v = (e && *e) ? std::atoi(e) : 256;
+                  if (v < 32) v = 32;
+                  if (params.max_new_tokens > 0 && params.max_new_tokens < v)
+                      v = params.max_new_tokens;
+                  return v;
+              }();
               if (!Ops::kv_init(ctx, T_prompt + 64) || !Ops::kv_init_batch(ctx, batch_n, T_prompt + max_new + 16)) {
                   free(text_embeds);
                   return out;
@@ -1335,6 +1342,7 @@ jobs:
           grep -q 'voxtral_run_llm_kv_batch' src/voxtral.cpp
           grep -q 'crispasr_run_voxtral_style_pipeline_batched' examples/cli/crispasr_llm_pipeline.h
           grep -q 'voxtral_kv_copy_to_slot' src/voxtral.cpp
+          grep -q 'CRISPASR_VOXTRAL_BATCH_MAXNEW' examples/cli/crispasr_llm_pipeline.h
       - name: Build (Snapdragon toolchain image)
         run: |
           docker run --rm \
