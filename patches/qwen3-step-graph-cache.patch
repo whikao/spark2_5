@@ -1,0 +1,356 @@
+diff --git a/src/qwen3_asr.cpp b/src/qwen3_asr.cpp
+index 4af93dee2..f7dc0ee1f 100644
+--- a/src/qwen3_asr.cpp
++++ b/src/qwen3_asr.cpp
+@@ -16,6 +16,7 @@
+ #include "core/thread_object.h"
+ #include "core/gpu_layers.h"
+ #include "core/cpu_exact_rows.h"
++#include "core/step_graph_cache.h"
+ #include "core/quant_bcast.h"
+ #include "core/crispasr_env.h"
+ #include "core/qwen3_ultra_boundary.h"
+@@ -291,8 +292,30 @@ struct qwen3_asr_context {
+     int cached_enc_T_chunk = 0;
+     int cached_enc_num_chunks = 0;
+     int cached_enc_T_chunk_out = 0;
++
++    // Lk-bucketed T=1 decode graph cache (CRISPASR_QWEN3_STEP_GRAPH=1 enables;
++    // see the parity note in the cache block below). Same idea as
++    // core/step_graph_cache.h and moss-diarize's graph cache: keep the built
++    // graph (plus its own metadata arena) alive and re-bind inputs per step.
++    // The scheduler path is kept — on Hexagon a few decode ops still fall back
++    // to CPU, and a cached graph that bypassed the sched would strand them.
++    // The KV-write cpy views bake n_past into view_offs, so they are re-based
++    // onto the current n_past before every alloc (see qwen3_asr_step_patch_kv).
++    struct step_slot {
++        int lk = 0;
++        std::vector<uint8_t> meta;
++        ggml_context* ctx0 = nullptr;
++        ggml_cgraph* gf = nullptr;
++        std::vector<ggml_tensor*> kv_writes; // CPY dst views with baked offset
++        std::vector<size_t> kv_write_base;
++    };
++    std::vector<step_slot*> step_cache;
++    ggml_tensor* step_cache_kv = nullptr; // kv_k_l[0] the slots were built against
++    int step_builds = 0;
+ };
+ 
++static void qwen3_asr_step_cache_clear(qwen3_asr_context* ctx);
++
+ // ===========================================================================
+ // Loader helpers
+ // ===========================================================================
+@@ -1277,9 +1300,18 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_from_embeds(qwen3_asr_context* ctx
+ //
+ // Per layer, the new K/V are written into the persistent cache at positions
+ // [n_past, n_past+n_tokens) and attention reads from [0, n_past+n_tokens).
++// fixed_kv_len > 0 builds a step graph for the Lk-bucketed decode cache: the
++// attention reads a fixed Lk-key window and takes the mask input, so the same
++// graph serves every n_past inside the bucket (padding keys are -inf). The
++// KV-write cpy views still bake n_past into their offsets; the caller re-bases
++// them per step. arena overrides the metadata arena (the cache gives each slot
++// its own); out_ctx0, when set, keeps the ggml_context alive for the caller
++// instead of freeing it (the tensors it owns stay valid either way).
+ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_past, int n_tokens,
+                                                  bool last_token_only = true, bool capture_hidden = false,
+-                                                 bool exact_rows = false) {
++                                                 bool exact_rows = false, int fixed_kv_len = 0,
++                                                 uint8_t* arena = nullptr, size_t arena_size = 0,
++                                                 ggml_context** out_ctx0 = nullptr) {
+     const auto& m = ctx->model;
+     const auto& hp = m.hparams;
+     const int d = (int)hp.llm_d_model;
+@@ -1291,14 +1323,14 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_p
+     const float theta = hp.llm_rope_theta;
+     const float attn_scale = 1.0f / std::sqrt((float)hd);
+     const int T = n_tokens;
+-    const int Lk = n_past + T; // total cache length after this call
++    const int Lk = fixed_kv_len > 0 ? fixed_kv_len : n_past + T; // total cache length after this call
+ 
+     GGML_ASSERT(ctx->kv_k && ctx->kv_v);
+     GGML_ASSERT(Lk <= ctx->kv_max_ctx);
+ 
+     ggml_init_params ip = {
+-        /*mem_size=*/ctx->compute_meta.size(),
+-        /*mem_buffer=*/ctx->compute_meta.data(),
++        /*mem_size=*/arena ? arena_size : ctx->compute_meta.size(),
++        /*mem_buffer=*/arena ? arena : ctx->compute_meta.data(),
+         /*no_alloc=*/true,
+     };
+     ggml_context* ctx0 = ggml_init(ip);
+@@ -1321,8 +1353,10 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_p
+     // For prefill we use flash_attn_ext too, which requires the mask to
+     // be F16 (and contiguous, broadcast-compatible with Q's trailing dims).
+     // exact_rows runs one maskless query per row, so it has no mask either.
++    // The bucketed T=1 step graph always declares it: keys [n_past+1, Lk) are
++    // padding and must be -inf, and a constant topology is the whole point.
+     ggml_tensor* causal_mask = nullptr;
+-    if (T > 1 && !exact_rows) {
++    if ((T > 1 && !exact_rows) || fixed_kv_len > 0) {
+         causal_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, T);
+         ggml_set_name(causal_mask, "causal_mask");
+         ggml_set_input(causal_mask);
+@@ -1362,7 +1396,7 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_p
+         ggml_tensor* attn = core_attn::kv_self_attn(ctx0, gf, x, b.attn_q_w, b.attn_k_w, b.attn_v_w, b.attn_output_w,
+                                                     b.attn_q_norm_w, b.attn_k_norm_w, positions, causal_mask,
+                                                     ctx->kv_k_l[il], ctx->kv_v_l[il], /*il=*/0, n_past, kvp,
+-                                                    b.attn_qkv_w); // per-layer cache tensor, so its layer index is 0
++                                                    b.attn_qkv_w, /*fixed_kv_len*/ fixed_kv_len); // per-layer cache tensor, so its layer index is 0
+         cur = ggml_add(ctx0, residual, attn);
+ 
+         // ---- FFN ----
+@@ -1399,7 +1433,10 @@ static ggml_cgraph* qwen3_asr_build_graph_llm_kv(qwen3_asr_context* ctx, int n_p
+ 
+     ggml_set_name(cur, "logits");
+     ggml_build_forward_expand(gf, cur);
+-    ggml_free(ctx0);
++    if (out_ctx0)
++        *out_ctx0 = ctx0;
++    else
++        ggml_free(ctx0);
+     return gf;
+ }
+ 
+@@ -1697,6 +1734,7 @@ extern "C" void qwen3_asr_free(qwen3_asr_context* ctx) {
+     }
+     if (ctx->sched)
+         ggml_backend_sched_free(ctx->sched);
++    qwen3_asr_step_cache_clear(ctx);
+     if (ctx->fused_buf)
+         ggml_backend_buffer_free(ctx->fused_buf);
+     if (ctx->fused_ctx)
+@@ -2087,6 +2125,8 @@ extern "C" float* qwen3_asr_raon_encode(qwen3_asr_context* ctx, const float* sam
+     return qwen3_asr_raon_encode_stages(ctx, samples, n_samples, 0, nullptr, nullptr, nullptr, nullptr, out_N, out_dim);
+ }
+ 
++static void qwen3_asr_step_cache_clear(qwen3_asr_context* ctx);
++
+ extern "C" bool qwen3_asr_kv_init(qwen3_asr_context* ctx, int max_ctx) {
+     if (!ctx || max_ctx <= 0)
+         return false;
+@@ -2096,6 +2136,7 @@ extern "C" bool qwen3_asr_kv_init(qwen3_asr_context* ctx, int max_ctx) {
+         // Grow: a long-audio prompt (unchunked 145 s ≈ 1.9k tokens; longer
+         // clips scale linearly) can exceed the capacity a previous shorter
+         // call allocated. Free and reallocate below at the new size.
++        qwen3_asr_step_cache_clear(ctx);
+         ggml_backend_buffer_free(ctx->kv_buf);
+         ggml_free(ctx->kv_ctx);
+         ctx->kv_buf = nullptr;
+@@ -2159,6 +2200,10 @@ extern "C" bool qwen3_asr_kv_init(qwen3_asr_context* ctx, int max_ctx) {
+         fprintf(stderr, "qwen3_asr: failed to allocate kv buffer\n");
+         return false;
+     }
++    // Zero-fill: the bucketed decode graph reads a fixed-width kv window whose
++    // slots past n_past are masked to -inf, and 0 * NaN would poison the
++    // masked lane if a fresh slot happened to hold non-finite bytes.
++    ggml_backend_buffer_clear(ctx->kv_buf, 0);
+     const size_t kbytes = ggml_nbytes(ctx->kv_k) * (size_t)n_lay;
+     const size_t vbytes = ggml_nbytes(ctx->kv_v) * (size_t)n_lay;
+     ctx->kv_max_ctx = max_ctx;
+@@ -2183,6 +2228,7 @@ extern "C" bool qwen3_asr_kv_grow(qwen3_asr_context* ctx, int max_ctx) {
+     const int old_max = ctx->kv_max_ctx, n_used = ctx->kv_n_used;
+ 
+     // Detach the old cache so kv_init allocates a second one beside it.
++    qwen3_asr_step_cache_clear(ctx);
+     ctx->kv_ctx = nullptr;
+     ctx->kv_buf = nullptr;
+     ctx->kv_k = ctx->kv_v = nullptr;
+@@ -2236,6 +2282,169 @@ extern "C" int qwen3_asr_kv_tensors(struct qwen3_asr_context* ctx, struct ggml_t
+     return 2 * n;
+ }
+ 
++// ===========================================================================
++// T=1 decode step-graph cache
++// ===========================================================================
++//
++// Every decoded token used to rebuild the whole 28-layer graph into
++// ctx->compute_meta, then re-split the scheduler around it. Topology is the
++// same for every token — only n_past moves — so build once per Lk bucket (same
++// reasoning and same width caveat as core/step_graph_cache.h: a bucket wastes
++// (Lk - n_past - 1) masked keys, so keep it narrow, round-to-power-of-two or
++// max_ctx are both losses) and re-bind per step:
++//
++//   * positions / inputs_embeds / causal_mask are graph inputs -> tensor_set
++//   * causal_mask [Lk] F16: 0 on [0, n_past], -inf on the bucket padding
++//   * KV-write cpy dst views bake n_past into view_offs -> re-based here
++//
++// Numerics: bit-identical to the rebuild path, provided the attention kernel
++// does not reorder the kv reduction when the read length changes. The bucket
++// itself is exact: keys past n_past are -inf in the F16 mask and contribute
++// exactly zero (0*x == 0, exp(-inf - M) == 0) in a fixed summation order.
++// Verified on CPU q4_k by md5: 60 s and 180 s clips, width 128, identical to
++// CRISPASR_QWEN3_STEP_GRAPH=0 once the CPU flash-attn split-kv path is kept
++// out of masked decode (ggml-cpu/ops.cpp: use_split_kv_path requires no mask
++// — that path splits kv across threads at nek1 >= 512 and reduces partials,
++// which is the only thing that ever changed a token). Hexagon's flash-attn
++// does not have that failure mode in principle: it parallelises over query
++// rows (never over kv), and fa_scan_active_blocks skips fully masked 64-key
++// blocks, so a bucket processes exactly the same active blocks in the same
++// order. One caveat for that backend: padded kv slots must be finite (KV is
++// zero-filled at kv_init), because 0 * NaN would poison a masked lane.
++// Still opt-in (CRISPASR_QWEN3_STEP_GRAPH=1) until the device md5 matches.
++
++static int qwen3_asr_step_graph_on() {
++    // Off unless asked for until the device (Hexagon) run md5-matches the
++    // rebuild path like the CPU run does (see the note in the comment block).
++    static const int on = []() {
++        const char* e = crispasr_env::get("CRISPASR_QWEN3_STEP_GRAPH");
++        return (e && std::strcmp(e, "1") == 0) ? 1 : 0;
++    }();
++    return on;
++}
++
++static int qwen3_asr_step_graph_width() {
++    static const int w = []() {
++        const char* e = crispasr_env::get("CRISPASR_QWEN3_STEP_BUCKET");
++        const int v = e ? std::atoi(e) : 0;
++        return v > 0 ? v : 128;
++    }();
++    return w;
++}
++
++static void qwen3_asr_step_cache_clear(qwen3_asr_context* ctx) {
++    for (auto* s : ctx->step_cache) {
++        if (s->ctx0)
++            ggml_free(s->ctx0);
++        delete s;
++    }
++    ctx->step_cache.clear();
++    ctx->step_cache_kv = nullptr;
++}
++
++static bool qwen3_asr_is_kv_tensor(const qwen3_asr_context* ctx, const ggml_tensor* t) {
++    for (const auto* k : ctx->kv_k_l)
++        if (k == t)
++            return true;
++    for (const auto* v : ctx->kv_v_l)
++        if (v == t)
++            return true;
++    return false;
++}
++
++// Returns the slot for bucket `lk`, building it on first use (probe build in
++// the shared arena to size the private one, then rebuild into it). nullptr on
++// failure -> caller takes the per-call path.
++static qwen3_asr_context::step_slot* qwen3_asr_step_slot_get(qwen3_asr_context* ctx, int lk) {
++    if (ctx->step_cache_kv != ctx->kv_k) {
++        // KV cache was grown/reallocated: every baked view offset is stale.
++        qwen3_asr_step_cache_clear(ctx);
++        ctx->step_cache_kv = ctx->kv_k;
++    }
++    for (auto* s : ctx->step_cache)
++        if (s->lk == lk)
++            return s;
++
++    ggml_context* probe_ctx = nullptr;
++    ggml_cgraph* probe = qwen3_asr_build_graph_llm_kv(ctx, /*n_past*/ 0, /*n_tokens*/ 1, /*last_token_only*/ true,
++                                                      false, false, lk, nullptr, 0, &probe_ctx);
++    if (!probe || !probe_ctx)
++        return nullptr;
++    const size_t need = ggml_used_mem(probe_ctx) + 64 * 1024;
++    ggml_free(probe_ctx);
++
++    auto* slot = new qwen3_asr_context::step_slot();
++    slot->lk = lk;
++    slot->meta.assign(need, 0);
++    ggml_context* built_ctx = nullptr;
++    ggml_cgraph* built =
++        qwen3_asr_build_graph_llm_kv(ctx, 0, 1, true, false, false, lk, slot->meta.data(), slot->meta.size(),
++                                     &built_ctx);
++    if (!built || !built_ctx) {
++        delete slot;
++        return nullptr;
++    }
++    slot->ctx0 = built_ctx;
++    slot->gf = built;
++    ctx->step_builds++;
++
++    for (int i = 0; i < ggml_graph_n_nodes(slot->gf); i++) {
++        ggml_tensor* node = ggml_graph_node(slot->gf, i);
++        if (!node || node->op != GGML_OP_CPY || !node->view_src)
++            continue;
++        if (!qwen3_asr_is_kv_tensor(ctx, node->view_src))
++            continue;
++        slot->kv_writes.push_back(node);
++        slot->kv_write_base.push_back(node->view_offs);
++    }
++    if ((int)ctx->step_cache.size() >= 4) {
++        // Lk only grows inside one decode; keep a couple of earlier buckets so
++        // a second, shorter utterance does not rebuild from scratch.
++        qwen3_asr_context::step_slot* old = ctx->step_cache.front();
++        ctx->step_cache.erase(ctx->step_cache.begin());
++        if (old->ctx0)
++            ggml_free(old->ctx0);
++        delete old;
++    }
++    ctx->step_cache.push_back(slot);
++    fprintf(stderr, "qwen3_asr: step-graph bucket Lk=%d built (width=%d, %d built, arena=%.0f KB)\n", lk,
++            qwen3_asr_step_graph_width(), ctx->step_builds, (double)slot->meta.size() / 1024.0);
++    return slot;
++}
++
++static void qwen3_asr_step_patch_kv(qwen3_asr_context::step_slot* slot, int n_past) {
++    for (size_t i = 0; i < slot->kv_writes.size(); i++) {
++        ggml_tensor* v = slot->kv_writes[i];
++        const size_t off = slot->kv_write_base[i] + (size_t)n_past * v->view_src->nb[1];
++        v->view_offs = off;
++        v->data = (char*)v->view_src->data + off;
++    }
++}
++
++// The scheduler's gallocr treats a tensor that already has `data` as external
++// and skips re-binding it (ggml_gallocr_init_tensor). A cached graph keeps its
++// tensors alive across steps, so once the scheduler's reservation changes
++// under it — every fresh prefill graph resizes it — those pointers dangle.
++// Release the scheduler-owned tensors here (weights and the KV cache stay: they
++// live in their own buffers) so alloc_graph binds them again this step.
++static bool qwen3_asr_is_own_buffer(const qwen3_asr_context* ctx, ggml_backend_buffer_t b) {
++    return b && (b == ctx->model.buf || b == ctx->model.buf_cpu || b == ctx->fused_buf || b == ctx->kv_buf);
++}
++
++static void qwen3_asr_step_release_sched_tensors(qwen3_asr_context* ctx, ggml_cgraph* gf) {
++    auto release = [&](ggml_tensor* t) {
++        if (!t || !t->buffer || qwen3_asr_is_own_buffer(ctx, t->buffer))
++            return;
++        t->data = nullptr;
++        t->buffer = nullptr;
++    };
++    for (int i = 0; i < ggml_graph_n_nodes(gf); i++)
++        release(ggml_graph_node(gf, i));
++    // Inputs are graph leafs, and ggml_cgraph is opaque here: name them.
++    for (const char* nm : {"inputs_embeds", "positions", "causal_mask"})
++        release(ggml_graph_get_tensor(gf, nm));
++}
++
+ static float* qwen3_asr_run_llm_kv_impl(qwen3_asr_context* ctx, const float* inputs_embeds, int n_tokens, int n_past,
+                                         int* out_n_tokens, int* out_vocab_size, bool last_token_only) {
+     if (!ctx || !inputs_embeds || n_tokens <= 0 || n_past < 0 ||
+@@ -2280,8 +2489,25 @@ static float* qwen3_asr_run_llm_kv_impl(qwen3_asr_context* ctx, const float* inp
+         }
+     }
+ 
+-    ggml_cgraph* gf =
+-        qwen3_asr_build_graph_llm_kv(ctx, n_past, n_tokens, last_token_only, /*capture_hidden=*/false, exact_rows);
++    // T=1 decode: prefer the cached bucket graph (mask covers the bucket
++    // padding; positions would otherwise bake n_past into the kv-write views).
++    ggml_cgraph* gf = nullptr;
++    bool step_graph = false;
++    if (n_tokens == 1 && last_token_only && qwen3_asr_step_graph_on()) {
++        const int lk = core_step_cache::bucket_for(n_past + 1, qwen3_asr_step_graph_width(), ctx->kv_max_ctx);
++        qwen3_asr_context::step_slot* slot = lk > 0 ? qwen3_asr_step_slot_get(ctx, lk) : nullptr;
++        if (slot) {
++            qwen3_asr_step_patch_kv(slot, n_past);
++            core_step_cache::fill_decode_mask(mask, n_past, lk);
++            gf = slot->gf;
++            step_graph = true;
++        }
++    }
++    if (!gf)
++        gf = qwen3_asr_build_graph_llm_kv(ctx, n_past, n_tokens, last_token_only, /*capture_hidden=*/false,
++                                          exact_rows);
++    if (step_graph)
++        qwen3_asr_step_release_sched_tensors(ctx, gf);
+     ggml_backend_sched_reset(ctx->sched);
+     if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
+         fprintf(stderr, "qwen3_asr: failed to alloc llm_kv graph\n");
