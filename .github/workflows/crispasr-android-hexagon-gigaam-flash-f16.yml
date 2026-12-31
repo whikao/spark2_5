@@ -1,0 +1,196 @@
+# 为 Android ARM64 构建 CrispASR（含 ggml-hexagon），在手机 NPU 上跑 GigaAM。
+#
+# 与 crispasr-android-hexagon-kyutai-diag.yml 的差别只有一处：给 src/gigaam.cpp
+# 的 flash 注意力分支加了 K/V -> F16 的 cast（只在内联补丁步骤里改，不改上游）。
+# 背景：HTP 的 flash_attn_ext 内核只接受 F16/Q8_0 的 K/V，F32 的 K/V 会被整条
+# 拒收并回落到 CPU，同时把 encoder 图按层切成 25 段；把 K/V cast 成 F16 后
+# K/V 变成连续张量，FA 可以留在 HTP 上，整张 encoder 图合成一段。
+# 只在 CRISPASR_GIGAAM_FLASH=1 时走这条分支，默认（手写注意力）路径不受影响。
+#
+# 产物：crispasr-android-hexagon-gigaam-flash-f16.tar.gz
+# 用法（设备）：
+#   cd ~/crispasr-gigaam-flash/lib && export LD_LIBRARY_PATH=$PWD:/vendor/lib64:/vendor/lib \
+#     ADSP_LIBRARY_PATH=$PWD CRISPASR_GIGAAM_FLASH=1 CRISPASR_GIGAAM_BENCH=1 \
+#     ../bin/crispasr --backend gigaam -m /sdcard/gguf/gigaam-multilingual-v2-e2e-rnnt-q8_0.gguf \
+#     -f /sdcard/30s16k.wav -l en -osrt -of /sdcard/1g_f16
+name: Build CrispASR Android + Hexagon (gigaam flash f16)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dump_on_fail:
+        description: "失败时打印构建日志（1=开）"
+        required: false
+        default: "1"
+      crispasr_ref:
+        description: "CrispASR ref/SHA（默认锁定已验证提交）"
+        required: false
+        default: "62fc6680a851b30a8f3b5870bb739afca4d2d2da"
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: crispasr-android-hexagon-gigaam-flash-f16.tar.gz
+  RELEASE_TAG: crispasr-android-hexagon-gigaam-flash-f16
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout CrispASR (with ggml submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: CrispStrobe/CrispASR
+          ref: ${{ inputs.crispasr_ref }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Record upstream commits
+        run: |
+          echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "GGML_SHA=$(git -C ggml rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='crispasr %h %s'
+
+      - name: Apply gigaam flash F16 K/V fix (inline, no patch file)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          p='src/gigaam.cpp'
+          s=open(p).read()
+          P=[
+          ('attn_out = ggml_flash_attn_ext(ctx0, Q3, K3, V_f, nullptr, scale, 0.0f, 0.0f);',
+           '// HTP flash_attn_ext accepts only F16/Q8_0 K/V; F32 K/V are rejected\n        // and fall back to the CPU once per layer. Cast K/V to F16 (the CPY\n        // also makes the permuted views contiguous). Q stays F32: both the CPU\n        // and HTP flash kernels take q F32, while CPU expects F32 q rows.\n        ggml_tensor* K_f   = ggml_cast(ctx0, K3,  GGML_TYPE_F16);\n        ggml_tensor* V_f16 = ggml_cast(ctx0, V_f, GGML_TYPE_F16);\n        attn_out = ggml_flash_attn_ext(ctx0, Q3, K_f, V_f16, nullptr, scale, 0.0f, 0.0f);'),
+          ('attn = ggml_flash_attn_ext(ctx0, Q3, K3, V3, nullptr, scale, 0.0f, 0.0f);',
+           '// HTP flash_attn_ext accepts only F16/Q8_0 K/V (see the conformer block).\n        ggml_tensor* K_f = ggml_cast(ctx0, K3, GGML_TYPE_F16);\n        ggml_tensor* V_f = ggml_cast(ctx0, V3, GGML_TYPE_F16);\n        attn = ggml_flash_attn_ext(ctx0, Q3, K_f, V_f, nullptr, scale, 0.0f, 0.0f);'),
+          ]
+          for i,(a,b) in enumerate(P):
+              n=s.count(a)
+              if n!=1: sys.exit('anchor %d matched %d times'%(i,n))
+              s=s.replace(a,b,1)
+          open(p,'w').write(s)
+          print('gigaam flash f16 inline: %d edits applied'%len(P))
+          PY
+          git diff --stat
+          grep -q 'ggml_tensor\* V_f16 = ggml_cast(ctx0, V_f, GGML_TYPE_F16);' src/gigaam.cpp
+          grep -q 'ggml_tensor\* V_f = ggml_cast(ctx0, V3, GGML_TYPE_F16);' src/gigaam.cpp
+          echo "gigaam flash F16 K/V edits applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Build (Snapdragon toolchain image)
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -e CRISPASR_SHA="${{ env.CRISPASR_SHA }}" \
+            -e GGML_SHA="${{ env.GGML_SHA }}" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+              set -euo pipefail
+              cd /workspace
+
+              echo "=== toolchain env ==="
+              echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+              echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+              echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+
+              rm -rf build-android pkg
+
+              echo "=== configure ==="
+              cmake -S . -B build-android -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=arm64-v8a \
+                -DANDROID_PLATFORM=android-28 \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+                -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+                -DGGML_HEXAGON=ON \
+                -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+                -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+                -DPREBUILT_LIB_DIR="toolv21_v81" \
+                -DGGML_NATIVE=OFF \
+                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2+sme2" \
+                -DGGML_OPENMP=ON \
+                -DCRISPASR_BUILD_TESTS=OFF \
+                -DCRISPASR_BUILD_SERVER=OFF \
+                -DCRISPASR_CURL=OFF \
+              || { echo "=== configure FAILED ==="; exit 4; }
+
+              echo "=== build: crispasr ==="
+              cmake --build build-android --target crispasr -j"$(nproc)" || { echo "=== build FAILED ==="; exit 5; }
+
+              echo "=== build HTP skels ==="
+              cmake --build build-android --target htp-v73 htp-v75 htp-v79 htp-v81 -j"$(nproc)" \
+                || echo "!!! skel 构建失败（继续看产物）"
+
+              echo "=== collect ==="
+              mkdir -p pkg/bin pkg/lib
+              cp build-android/bin/crispasr pkg/bin/ 2>/dev/null || find build-android -name crispasr -type f -exec cp {} pkg/bin/ \;
+              # 带上构建目录里所有共享库（libggml.so / libggml-base.so / libggml-cpu.so /
+              # libcrispasr.so / libggml-htp-v*.so / libc++_shared.so 都在这里）
+              find build-android -name "*.so" -type f -exec cp -n {} pkg/lib/ \; 2>/dev/null || true
+              # crispasr 主程序自身用了 OpenMP（不受 GGML_OPENMP 控制），需要 NDK 的 libomp.so
+              OMPLIB=$(find "$ANDROID_NDK_ROOT" -path "*/linux/aarch64/libomp.so" -type f 2>/dev/null | head -1)
+              echo "libomp: ${OMPLIB:-（未找到）}"
+              [ -n "$OMPLIB" ] && cp "$OMPLIB" pkg/lib/ || true
+
+              STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name "llvm-strip" -type f 2>/dev/null | head -1)
+              [ -z "$STRIP" ] && STRIP=$(command -v strip || true)
+              [ -n "$STRIP" ] && { "$STRIP" --strip-unneeded pkg/bin/crispasr 2>/dev/null || true; }
+
+              echo "htp 符号命中: $(strings pkg/bin/crispasr 2>/dev/null | grep -ciE "htp_iface|ggml-hex|htp-drv")"
+              echo "skel 数量: $(ls pkg/lib/libggml-htp-v*.so 2>/dev/null | wc -l)"
+              ls -lh pkg/bin pkg/lib
+
+              {
+                printf "crispasr commit: %s\n" "$CRISPASR_SHA"
+                printf "ggml commit:     %s\n" "$GGML_SHA"
+                printf "GGML_HEXAGON:    ON\n"
+                printf "run (all env vars visible on one line):\n"
+                printf "  cd lib && LD_LIBRARY_PATH=$PWD:/vendor/lib64:/vendor/lib ADSP_LIBRARY_PATH=$PWD GGML_HEXAGON_OPFILTER=\"CONT|REPEAT\" ../bin/crispasr --backend gigaam -m gigaam.gguf -f in.wav -l en -osrt\n"
+              } > pkg/BUILD_INFO.txt
+            '
+
+      - name: Dump build diagnostics on failure
+        if: failure() && inputs.dump_on_fail == '1'
+        run: |
+          find build-android -maxdepth 2 -name "*.log" -exec sh -c 'echo "--- $1 ---"; tail -40 "$1"' _ {} \; 2>/dev/null | head -150 || true
+          tail -60 build-android/CMakeFiles/CMakeError.log 2>/dev/null || true
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          tar -czf "$PACKAGE_FILE" -C pkg .
+          ls -lh "$PACKAGE_FILE"
+          sha256sum "$PACKAGE_FILE" | tee "$PACKAGE_FILE.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-android-hexagon-gigaam-flash-f16
+          path: |
+            ${{ env.PACKAGE_FILE }}
+            ${{ env.PACKAGE_FILE }}.sha256
+          if-no-files-found: error
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          printf '%s\n' \
+            "CrispASR for Android arm64 with ggml-hexagon (scheduler-based, so conv can fall back to CPU)." \
+            "" \
+            "crispasr @ $CRISPASR_SHA, ggml @ $GGML_SHA" \
+            "run: sh crispasr.sh --backend moss-diarize -m moss.gguf -f in.wav" \
+            "run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$notes"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "CrispASR Android + Hexagon (latest)" --notes-file "$notes" --prerelease
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "CrispASR Android + Hexagon (latest)" --notes-file "$notes" --prerelease
+          fi
+          gh release upload "$RELEASE_TAG" "$PACKAGE_FILE" "$PACKAGE_FILE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
