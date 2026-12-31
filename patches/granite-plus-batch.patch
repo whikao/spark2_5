@@ -1,0 +1,122 @@
+--- a/examples/cli/crispasr_backend_granite.cpp
++++ b/examples/cli/crispasr_backend_granite.cpp
+@@ -246,6 +246,79 @@
+ }
+     }
+ 
++    // Non-SAA PLUS post-processing: parse [T:N] word end-time tags into
++    // words[] + clean text, strip residual silence markers, then apply the
++    // same n-gram loop collapse to both text and words. Shared by the serial
++    // transcribe() tail and the batched transcribe_batch() tail so a plus
++    // model decoded through the M-lane path produces identical output.
++    void postprocess_plus_text(crispasr_segment& seg, int64_t t_offset_cs, const whisper_params& params) {
++        const bool is_plus = granite_speech_is_plus(ctx_);
++        const bool want_ts = is_plus && (params.output_wts || params.output_jsn_full || params.max_len > 0 ||
++                                         params.output_srt || params.output_vtt || params.split_on_punct);
++        if (want_ts && !seg.text.empty()) {
++            int64_t ts_last_t = t_offset_cs;
++            int64_t ts_offset_cs = 0;
++            static const std::regex ts_re(R"(([^\[\s]+)\s*\[T:(\d+)\])");
++            std::sregex_iterator it(seg.text.begin(), seg.text.end(), ts_re);
++            std::sregex_iterator end;
++            std::string clean;
++            std::vector<crispasr_word> words;
++            for (; it != end; ++it) {
++                std::string word = (*it)[1].str();
++                int64_t raw_cs = std::stoll((*it)[2].str());
++                int64_t abs_cs = raw_cs + ts_offset_cs + t_offset_cs;
++                while (abs_cs < ts_last_t)
++                    abs_cs += 1000, ts_offset_cs += 1000;
++                if (word != "_") { // skip silence tokens
++                    crispasr_word w;
++                    w.text = word;
++                    w.t0 = ts_last_t;
++                    w.t1 = abs_cs;
++                    words.push_back(std::move(w));
++                    if (!clean.empty())
++                        clean += " ";
++                    clean += word;
++                }
++                ts_last_t = abs_cs;
++            }
++            if (!words.empty()) {
++                seg.words = std::move(words);
++                seg.text = std::move(clean);
++            } else if (seg.text.find("[T:") != std::string::npos) {
++                // Near-empty chunk that emitted only silence markers
++                // ("_ [T:179]"). Strip the residual [T:N] tags + bare "_" so the
++                // junk doesn't leak into the transcript (#205).
++                static const std::regex tag_re(R"(\[T:\d+\])");
++                seg.text = std::regex_replace(seg.text, tag_re, "");
++                while (!seg.text.empty() && (seg.text.back() == ' ' || seg.text.back() == '\t'))
++                    seg.text.pop_back();
++                while (!seg.text.empty() && (seg.text.front() == ' ' || seg.text.front() == '\t'))
++                    seg.text.erase(seg.text.begin());
++                if (seg.text == "_")
++                    seg.text.clear();
++            }
++        }
++        seg.text = core_ngram::fix_loops(seg.text);
++        // issue #218 follow-up: seg.words (native [T:N] word timestamps) was
++        // built from the raw, un-collapsed text above — filter it with the
++        // same collapse decision so word-level output doesn't still show
++        // every repeated word.
++        if (!seg.words.empty()) {
++            std::vector<std::string> word_texts;
++            word_texts.reserve(seg.words.size());
++            for (const auto& w : seg.words)
++                word_texts.push_back(w.text);
++            const std::vector<int> keep = core_ngram::fix_loops_keep_indices(word_texts);
++            if (keep.size() != seg.words.size()) {
++                std::vector<crispasr_word> filtered;
++                filtered.reserve(keep.size());
++                for (int idx : keep)
++                    filtered.push_back(std::move(seg.words[idx]));
++                seg.words = std::move(filtered);
++            }
++        }
++    }
++
+     std::vector<crispasr_segment> transcribe(const float* samples, int n_samples, int64_t t_offset_cs,
+                                              const whisper_params& params) override {
+         std::vector<crispasr_segment> out;
+@@ -748,10 +821,10 @@
+             return false;
+         if (granite_batch_max_items() < 2)
+             return false;
+-        // plus models keep the original per-slice path (timestamps / SAA prompt)
+-        if (!granite_speech_is_plus(ctx_))
+-            return granite_speech_batch_decode_ready(ctx_);
+-        return false;
++        // Plus models share the same LLM graph and control-token prompt path;
++        // their [T:N] post-processing runs per lane in transcribe_batch().
++        // SAA (params.diarize) still falls back to serial inside transcribe_batch().
++        return granite_speech_batch_decode_ready(ctx_);
+     }
+ 
+     int batch_transcribe_max_items() const override { return granite_batch_max_items(); }
+@@ -846,7 +919,14 @@
+             p.insert(p.end(), suffix_ids.begin(), suffix_ids.end());
+             max_prompt = std::max(max_prompt, (int)p.size());
+         }
+-        const int max_new = params.max_new_tokens > 0 ? params.max_new_tokens : 200;
++        // Plus timestamp instructions generate one [T:N] tag per word, so the
++        // default 200-token budget would truncate the chunk and force a serial
++        // rerun; match transcribe()'s 4096-token budget when timestamps are on.
++        const bool batch_plus_ts =
++            granite_speech_is_plus(ctx_) &&
++            (params.output_wts || params.output_jsn_full || params.max_len > 0 || params.output_srt ||
++             params.output_vtt || params.split_on_punct);
++        const int max_new = params.max_new_tokens > 0 ? params.max_new_tokens : (batch_plus_ts ? 4096 : 200);
+         int Lk = 4096;
+         if (tight_kv) {
+             // Size rows to exactly prompt + generation budget (rounded up to 128).
+@@ -1020,7 +1100,7 @@
+                 free(text);
+             while (!seg.text.empty() && (seg.text.front() == ' ' || seg.text.front() == '\n'))
+                 seg.text.erase(seg.text.begin());
+-            seg.text = core_ngram::fix_loops(seg.text);
++            postprocess_plus_text(seg, l.t_offset_cs, params);
+             seg.tokens.reserve(l.tokens.size());
+             for (size_t k = 0; k < l.tokens.size(); k++) {
+                 if (l.tokens[k] == eos_tok)
