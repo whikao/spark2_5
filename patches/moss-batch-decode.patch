@@ -1,0 +1,839 @@
+diff --git a/examples/cli/crispasr_backend.h b/examples/cli/crispasr_backend.h
+index 9ea1f3b4b..44928d3d0 100644
+--- a/examples/cli/crispasr_backend.h
++++ b/examples/cli/crispasr_backend.h
+@@ -186,6 +186,27 @@ public:
+     virtual std::vector<crispasr_segment> transcribe(const float* samples, int n_samples, int64_t t_offset_cs,
+                                                      const whisper_params& params) = 0;
+ 
++    // ---- Optional multi-slice batched transcribe ----
++    // Lets a backend process a group of independent slices together (e.g.
++    // moss decodes up to 4 slices per LLM step so HTP matmuls run with T=M
++    // instead of T=1). The dispatcher only calls transcribe_batch() in the
++    // sequential path and treats each returned entry exactly like transcribe().
++    struct crispasr_batch_item {
++        const float* samples = nullptr;
++        int n_samples = 0;
++        int64_t t_offset_cs = 0;
++    };
++    virtual bool supports_batch_transcribe() const { return false; }
++    virtual int batch_transcribe_max_items() const { return 1; }
++    virtual std::vector<std::vector<crispasr_segment>> transcribe_batch(
++        const std::vector<crispasr_batch_item>& items, const whisper_params& params) {
++        std::vector<std::vector<crispasr_segment>> out;
++        out.reserve(items.size());
++        for (const auto& it : items)
++            out.push_back(transcribe(it.samples, it.n_samples, it.t_offset_cs, params));
++        return out;
++    }
++
+     // Optional per-frame dense CTC grid captured by the most recent transcribe()
+     // when params.return_logits is true. Backends that do not produce a dense
+     // CTC grid return nullptr. The pointer is owned by the backend and valid
+diff --git a/examples/cli/crispasr_backend_moss_transcribe_diarize.cpp b/examples/cli/crispasr_backend_moss_transcribe_diarize.cpp
+index 2ac6c4f03..082d69445 100644
+--- a/examples/cli/crispasr_backend_moss_transcribe_diarize.cpp
++++ b/examples/cli/crispasr_backend_moss_transcribe_diarize.cpp
+@@ -99,6 +99,86 @@ public:
+         return result;
+     }
+ 
++    // ---- Multi-slice batched decode (CRISPASR_MOSS_BATCH_DECODE=1 enables;
++    // default off; CRISPASR_MOSS_BATCH_MAX overrides group size, default 4).
++    bool supports_batch_transcribe() const override {
++        if (!ctx_)
++            return false;
++        // Opt-in until the device md5 matches the serial path (CPU: 60 s
++        // bit-identical, 180 s flips one near-tie token).
++        const char* e = std::getenv("CRISPASR_MOSS_BATCH_DECODE");
++        if (!e || std::strcmp(e, "1") != 0)
++            return false;
++        return true;
++    }
++
++    int batch_transcribe_max_items() const override {
++        int max_items = 4;
++        if (const char* e = std::getenv("CRISPASR_MOSS_BATCH_MAX")) {
++            const int v = atoi(e);
++            if (v >= 1 && v <= 8)
++                max_items = v;
++        }
++        return max_items;
++    }
++
++    std::vector<std::vector<crispasr_segment>> transcribe_batch(const std::vector<crispasr_batch_item>& items,
++                                                                const whisper_params& params) override {
++        auto serial_all = [&]() {
++            std::vector<std::vector<crispasr_segment>> out;
++            out.reserve(items.size());
++            for (const auto& it : items)
++                out.push_back(transcribe(it.samples, it.n_samples, it.t_offset_cs, params));
++            return out;
++        };
++        if (!ctx_ || items.size() < 2 || !supports_batch_transcribe() || params.beam_size > 1 ||
++            params.temperature > 0.0f)
++            return serial_all();
++
++        // Per-call settings mirrored from transcribe().
++        moss_diarize_set_beam_size(ctx_, params.beam_size > 0 ? params.beam_size : 1);
++        moss_diarize_set_sampling(ctx_, params.temperature, params.tts_top_k, params.tts_top_p, params.seed);
++        moss_diarize_set_max_new_tokens(ctx_, params.max_new_tokens_explicit ? params.max_new_tokens : 0);
++        if (!params.hotwords.empty())
++            moss_diarize_set_hotwords(ctx_, params.hotwords.c_str());
++
++        const int M = (int)items.size();
++        std::vector<const float*> ptrs(M);
++        std::vector<int> ns(M);
++        for (int i = 0; i < M; i++) {
++            ptrs[i] = items[i].samples;
++            ns[i] = items[i].n_samples;
++        }
++        std::vector<struct moss_diarize_segment*> seg_lists(M, nullptr);
++        std::vector<int> seg_counts(M, 0);
++        const int max_per_item = 256; // same cap as transcribe()'s raw_segs(256)
++        if (moss_diarize_transcribe_segments_batch(ctx_, ptrs.data(), ns.data(), M, seg_lists.data(),
++                                                   seg_counts.data(), max_per_item) != 0) {
++            for (auto* p : seg_lists)
++                free(p);
++            return serial_all();
++        }
++        std::vector<std::vector<crispasr_segment>> out(M);
++        for (int i = 0; i < M; i++) {
++            const int64_t t_offset_cs = items[i].t_offset_cs;
++            for (int k = 0; k < seg_counts[i]; k++) {
++                const auto& s = seg_lists[i][k];
++                crispasr_segment seg;
++                seg.t0 = s.t0_cs + t_offset_cs;
++                seg.t1 = s.t1_cs + t_offset_cs;
++                seg.text = s.text;
++                if (s.speaker_id > 0) {
++                    char spk[32];
++                    snprintf(spk, sizeof(spk), "(Speaker %d) ", s.speaker_id);
++                    seg.speaker = spk;
++                }
++                out[i].push_back(std::move(seg));
++            }
++            free(seg_lists[i]);
++        }
++        return out;
++    }
++
+     void shutdown() override {
+         if (ctx_) {
+             moss_diarize_free(ctx_);
+diff --git a/examples/cli/crispasr_run.cpp b/examples/cli/crispasr_run.cpp
+index d71bafc30..e3549f953 100644
+--- a/examples/cli/crispasr_run.cpp
++++ b/examples/cli/crispasr_run.cpp
+@@ -2132,6 +2132,37 @@ int process_one_input(CrispasrBackend& backend, const std::string& fname_inp, co
+                 process_slice(i, backend); // lone qualifying slice: nothing to overlap
+             i = j;
+         }
++    } else if (backend.supports_batch_transcribe() && slices.size() > 1 && !params.return_logits) {
++        // Batched slice processing: hand a group of slices to the backend so it
++        // can run one shared decode pass over them (moss: up to 4 slices per
++        // LLM step). Results map 1:1 onto slices; post-processing per slice is
++        // identical to process_slice().
++        const int bsz = std::max(1, backend.batch_transcribe_max_items());
++        if (!params.no_prints)
++            fprintf(stderr, "crispasr: batch processing %zu slices with batch_size=%d\n", slices.size(), bsz);
++        for (size_t lo = 0; lo < slices.size(); lo += (size_t)bsz) {
++            const size_t hi = std::min(slices.size(), lo + (size_t)bsz);
++            std::vector<CrispasrBackend::crispasr_batch_item> items;
++            items.reserve(hi - lo);
++            for (size_t i = lo; i < hi; i++) {
++                int ext_start = 0, ext_end = 0;
++                int64_t ext_t0_cs = 0;
++                slice_ext_range(i, ext_start, ext_end, ext_t0_cs);
++                CrispasrBackend::crispasr_batch_item it;
++                it.samples = samples.data() + ext_start;
++                it.n_samples = ext_end - ext_start;
++                it.t_offset_cs = ext_t0_cs;
++                items.push_back(it);
++            }
++            auto results = backend.transcribe_batch(items, params);
++            for (size_t k = 0; k < hi - lo; k++) {
++                size_t i = lo + k;
++                if (k < results.size())
++                    finish_slice(i, std::move(results[k]), backend);
++                else
++                    process_slice(i, backend);
++            }
++        }
+     } else if (n_workers > 1 && slices.size() > 1) {
+         // Parallel slice processing with separate backend instances
+         if (!params.no_prints) {
+diff --git a/src/moss_transcribe_diarize.cpp b/src/moss_transcribe_diarize.cpp
+index 6e1e54e8f..5d62ffe1b 100644
+--- a/src/moss_transcribe_diarize.cpp
++++ b/src/moss_transcribe_diarize.cpp
+@@ -214,6 +214,10 @@ struct moss_diarize_context {
+     ggml_tensor* kv_v = nullptr;
+     int kv_max_ctx = 0;
+     int kv_n_used = 0;
++    // Number of independent KV lanes in the current cache (1 = single stream;
++    // >1 = multi-slice batched decode, layout (hd, max_ctx, n_kv*lanes, n_layers)
++    // with slot = lane * n_kv + kv_head).
++    int kv_lanes = 1;
+ 
+     int n_threads = 4;
+     std::string model_path;
+@@ -1211,7 +1215,7 @@ extern "C" float* moss_diarize_run_adaptor(struct moss_diarize_context* ctx, con
+ 
+ static moss_built_graph moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, int n_tokens, int n_past,
+                                                          bool last_token_only, int fixed_kv_len, uint8_t* arena,
+-                                                         size_t arena_size) {
++                                                         size_t arena_size, int kv_lane = -1) {
+     const auto& hp = ctx->model.hparams;
+     const auto& llm = ctx->model.llm;
+     const int d = (int)hp.llm_dim;
+@@ -1283,6 +1287,21 @@ static moss_built_graph moss_diarize_build_llm_kv_graph(moss_diarize_context* ct
+     attn_p.gqa_mode = s_gqa_mode;
+     attn_p.rope_type = GGML_ROPE_TYPE_NEOX;
+ 
++    // lane >= 0 selects one lane's contiguous n_kv-head slice of a multi-lane
++    // cache: a 4D view with the same nb[1..3] as the parent so every
++    // per-layer offset (il * nb[3]) and CPY write offset (n_past * nb[1])
++    // inside kv_self_attn lands in this lane's slots.
++    ggml_tensor* kv_k_use = ctx->kv_k;
++    ggml_tensor* kv_v_use = ctx->kv_v;
++    if (kv_lane >= 0) {
++        const int n_kv = n_kv_heads;
++        const size_t off = (size_t)kv_lane * n_kv * ctx->kv_k->nb[2];
++        kv_k_use = ggml_view_4d(ctx0, ctx->kv_k, head_dim, ctx->kv_max_ctx, n_kv, (int64_t)hp.llm_layers,
++                                ctx->kv_k->nb[1], ctx->kv_k->nb[2], ctx->kv_k->nb[3], off);
++        kv_v_use = ggml_view_4d(ctx0, ctx->kv_v, head_dim, ctx->kv_max_ctx, n_kv, (int64_t)hp.llm_layers,
++                                ctx->kv_v->nb[1], ctx->kv_v->nb[2], ctx->kv_v->nb[3], off);
++    }
++
+     ggml_tensor* cur = embeds_in;
+     for (uint32_t il = 0; il < hp.llm_layers; il++) {
+         const auto& blk = llm.blocks[il];
+@@ -1293,7 +1312,7 @@ static moss_built_graph moss_diarize_build_llm_kv_graph(moss_diarize_context* ct
+ 
+         ggml_tensor* attn_out = core_attn::kv_self_attn(ctx0, gf, h, blk.attn_q_w, blk.attn_k_w, blk.attn_v_w,
+                                                         blk.attn_o_w, blk.q_norm_w, blk.k_norm_w, positions,
+-                                                        causal_mask, ctx->kv_k, ctx->kv_v, (int)il, n_past, attn_p,
++                                                        causal_mask, kv_k_use, kv_v_use, (int)il, n_past, attn_p,
+                                                         /*qkv_w*/ nullptr, /*fixed_kv_len*/ fixed_kv_len,
+                                                         /*kv_indices*/ nullptr);
+         cur = ggml_add(ctx0, residual, attn_out);
+@@ -1321,13 +1340,14 @@ static moss_built_graph moss_diarize_build_llm_kv_graph(moss_diarize_context* ct
+ // KV cache management
+ // ===========================================================================
+ 
+-extern "C" bool moss_diarize_kv_init(struct moss_diarize_context* ctx, int max_ctx) {
+-    if (!ctx)
++static bool moss_diarize_kv_init_lanes(moss_diarize_context* ctx, int max_ctx, int lanes) {
++    if (!ctx || lanes < 1)
+         return false;
+     // Cached LLM graphs reference the kv_k/kv_v tensors; a (re)allocated KV
+     // cache invalidates them.
+     moss_diarize_graph_cache_clear(ctx, 2);
+     moss_diarize_graph_cache_clear(ctx, 3);
++    moss_diarize_graph_cache_clear(ctx, 5);
+     const auto& hp = ctx->model.hparams;
+     const int n_layers = (int)hp.llm_layers;
+     const int n_kv = (int)hp.llm_n_kv_heads;
+@@ -1337,24 +1357,50 @@ extern "C" bool moss_diarize_kv_init(struct moss_diarize_context* ctx, int max_c
+ 
+     struct ggml_init_params kv_params = {2 * ggml_tensor_overhead(), nullptr, true};
+     ctx->kv_ctx = ggml_init(kv_params);
+-    ctx->kv_k = ggml_new_tensor_4d(ctx->kv_ctx, kv_type, hd, max_ctx, n_kv, n_layers);
+-    ctx->kv_v = ggml_new_tensor_4d(ctx->kv_ctx, kv_type, hd, max_ctx, n_kv, n_layers);
++    ctx->kv_k = ggml_new_tensor_4d(ctx->kv_ctx, kv_type, hd, max_ctx, n_kv * lanes, n_layers);
++    ctx->kv_v = ggml_new_tensor_4d(ctx->kv_ctx, kv_type, hd, max_ctx, n_kv * lanes, n_layers);
+     ggml_set_name(ctx->kv_k, "kv_k");
+     ggml_set_name(ctx->kv_v, "kv_v");
+ 
+     ctx->kv_buf = ggml_backend_alloc_ctx_tensors(ctx->kv_ctx, ctx->backend);
+     if (!ctx->kv_buf) {
+-        fprintf(stderr, "moss_diarize: kv alloc failed for max_ctx=%d\n", max_ctx);
++        fprintf(stderr, "moss_diarize: kv alloc failed for max_ctx=%d lanes=%d\n", max_ctx, lanes);
+         ggml_free(ctx->kv_ctx);
+         ctx->kv_ctx = nullptr;
+         return false;
+     }
+     ctx->kv_max_ctx = max_ctx;
+     ctx->kv_n_used = 0;
++    ctx->kv_lanes = lanes;
+     ggml_backend_buffer_clear(ctx->kv_buf, 0);
+     return true;
+ }
+ 
++extern "C" bool moss_diarize_kv_init(struct moss_diarize_context* ctx, int max_ctx) {
++    return moss_diarize_kv_init_lanes(ctx, max_ctx, 1);
++}
++
++// Ensure the KV cache is at least max_ctx rows with exactly `lanes` lanes,
++// zero-filled (the bucketed decode reads a fixed-width masked window; stale
++// non-finite bytes in padded rows would poison 0 * NaN lanes).
++static bool moss_diarize_kv_prepare(moss_diarize_context* ctx, int max_ctx, int lanes) {
++    if (!ctx)
++        return false;
++    if (ctx->kv_k && ctx->kv_max_ctx >= max_ctx && ctx->kv_lanes == lanes) {
++        moss_diarize_kv_reset(ctx);
++        return true;
++    }
++    if (ctx->kv_buf)
++        ggml_backend_buffer_free(ctx->kv_buf);
++    if (ctx->kv_ctx)
++        ggml_free(ctx->kv_ctx);
++    ctx->kv_buf = nullptr;
++    ctx->kv_ctx = nullptr;
++    ctx->kv_k = nullptr;
++    ctx->kv_v = nullptr;
++    return moss_diarize_kv_init_lanes(ctx, max_ctx, lanes);
++}
++
+ extern "C" void moss_diarize_kv_reset(struct moss_diarize_context* ctx) {
+     if (ctx && ctx->kv_buf) {
+         ggml_backend_buffer_clear(ctx->kv_buf, 0);
+@@ -1585,6 +1631,267 @@ extern "C" float* moss_diarize_run_llm_kv(struct moss_diarize_context* ctx, cons
+     return result;
+ }
+ 
++// ===========================================================================
++// Multi-slice batched decode (CRISPASR_MOSS_BATCH_DECODE, default on)
++//
++// Dispatcher slices are independent sequences. Running them one after another
++// makes every decode step read all ~780 MB of LLM weights for a single token.
++// Here M slices advance together: one T=M graph reads the weights once and
++// produces M tokens. Each lane keeps its own KV rows in a shared cache laid
++// out (hd, max_ctx, n_kv*M, n_layers) with slot = lane*n_kv + kv_head; the
++// per-lane prefill/attention calls see exactly the same tensor shapes,
++// strides and mask as the single-stream path (per-lane flash_attn_ext with a
++// [Lk,1] mask over the lane's own strided cache view), so the only numeric
++// difference vs serial is that the linear projections run as a T=M GEMM
++// instead of M separate T=1 matvecs.
++// ===========================================================================
++
++static const bool moss_batch_skip_kv_cont = []() {
++    const char* s = std::getenv("CRISPASR_KV_READ_NOCONT");
++    return s && *s && std::strcmp(s, "0") != 0;
++}();
++
++static moss_built_graph moss_diarize_build_llm_batched_graph(moss_diarize_context* ctx, int M, int Lk, uint8_t* arena,
++                                                             size_t arena_size) {
++    const auto& hp = ctx->model.hparams;
++    const auto& llm = ctx->model.llm;
++    const int d = (int)hp.llm_dim;
++    const int n_q = (int)hp.llm_n_heads;
++    const int n_kv = (int)hp.llm_n_kv_heads;
++    const int hd = (int)hp.llm_head_dim;
++    const int n_layers = (int)hp.llm_layers;
++    const int S = n_kv * M;
++
++    struct ggml_init_params gparams = {arena_size, arena, true};
++    ggml_context* ctx0 = ggml_init(gparams);
++    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
++
++    ggml_tensor* embeds_in = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, M);
++    ggml_set_name(embeds_in, "inputs_embeds");
++    ggml_set_input(embeds_in);
++
++    ggml_tensor* positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, M);
++    ggml_set_name(positions, "positions");
++    ggml_set_input(positions);
++
++    ggml_tensor* batch_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, M);
++    ggml_set_name(batch_mask, "batch_mask");
++    ggml_set_input(batch_mask);
++
++    // Shape (1, S): set_rows writes one row per slot (ne2 = S), its index read
++    // from c[slot] because ne01 = 1 and c->ne[0] = 1.
++    ggml_tensor* kv_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, S);
++    ggml_set_name(kv_idx, "batch_kv_idx");
++    ggml_set_input(kv_idx);
++
++    const float eps = hp.llm_rms_eps;
++    const float theta = hp.llm_rope_theta;
++    const float attn_scale = 1.0f / std::sqrt((float)hd);
++
++    ggml_tensor* cur = embeds_in;
++    for (int il = 0; il < n_layers; il++) {
++        const auto& blk = llm.blocks[il];
++        ggml_tensor* residual = cur;
++
++        ggml_tensor* h = ggml_rms_norm(ctx0, cur, eps);
++        h = ggml_mul(ctx0, h, blk.attn_norm_w);
++
++        ggml_tensor* Q = ggml_mul_mat(ctx0, blk.attn_q_w, h);
++        ggml_tensor* K = ggml_mul_mat(ctx0, blk.attn_k_w, h);
++        ggml_tensor* V = ggml_mul_mat(ctx0, blk.attn_v_w, h);
++        Q = ggml_reshape_3d(ctx0, Q, hd, n_q, M);
++        K = ggml_reshape_3d(ctx0, K, hd, n_kv, M);
++        V = ggml_reshape_3d(ctx0, V, hd, n_kv, M);
++        if (blk.q_norm_w) {
++            Q = ggml_rms_norm(ctx0, Q, eps);
++            Q = ggml_mul(ctx0, Q, blk.q_norm_w);
++        }
++        if (blk.k_norm_w) {
++            K = ggml_rms_norm(ctx0, K, eps);
++            K = ggml_mul(ctx0, K, blk.k_norm_w);
++        }
++        Q = ggml_rope_ext(ctx0, Q, positions, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, theta, 1.0f, 0.0f, 1.0f, 32.0f,
++                          1.0f);
++        K = ggml_rope_ext(ctx0, K, positions, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, theta, 1.0f, 0.0f, 1.0f, 32.0f,
++                          1.0f);
++
++        // Scatter the M new K/V rows: flatten (hd, n_kv, M) in lane-major slot
++        // order slot = lane*n_kv + kv, written at row positions[lane].
++        ggml_tensor* K3 = ggml_reshape_3d(ctx0, K, hd, 1, S);
++        ggml_tensor* V3 = ggml_reshape_3d(ctx0, V, hd, 1, S);
++        ggml_tensor* k_layer = ggml_view_3d(ctx0, ctx->kv_k, hd, Lk, S, ctx->kv_k->nb[1], ctx->kv_k->nb[2],
++                                            (size_t)il * ctx->kv_k->nb[3]);
++        ggml_tensor* v_layer = ggml_view_3d(ctx0, ctx->kv_v, hd, Lk, S, ctx->kv_v->nb[1], ctx->kv_v->nb[2],
++                                            (size_t)il * ctx->kv_v->nb[3]);
++        ggml_tensor* sr_k = ggml_set_rows(ctx0, k_layer, K3, kv_idx);
++        ggml_tensor* sr_v = ggml_set_rows(ctx0, v_layer, V3, kv_idx);
++        ggml_build_forward_expand(gf, sr_k);
++        ggml_build_forward_expand(gf, sr_v);
++
++        // Per-lane flash attention: same shapes/strides/mask as the serial T=1
++        // decode, then concat the M (hd*n_q, 1) results into (hd*n_q, M).
++        ggml_tensor* attn_all = nullptr;
++        for (int lane = 0; lane < M; lane++) {
++            ggml_tensor* Kl = ggml_view_3d(ctx0, sr_k, hd, Lk, n_kv, ctx->kv_k->nb[1], ctx->kv_k->nb[2],
++                                           (size_t)lane * n_kv * ctx->kv_k->nb[2]);
++            ggml_tensor* Vl = ggml_view_3d(ctx0, sr_v, hd, Lk, n_kv, ctx->kv_v->nb[1], ctx->kv_v->nb[2],
++                                           (size_t)lane * n_kv * ctx->kv_v->nb[2]);
++            if (!moss_batch_skip_kv_cont) {
++                Kl = ggml_cont(ctx0, Kl);
++                Vl = ggml_cont(ctx0, Vl);
++            }
++            ggml_tensor* q_lane = ggml_view_3d(ctx0, Q, hd, n_q, 1, Q->nb[1], Q->nb[2], (size_t)lane * Q->nb[2]);
++            ggml_tensor* qperm = ggml_cont(ctx0, ggml_permute(ctx0, q_lane, 0, 2, 1, 3));
++            ggml_tensor* mask_lane =
++                ggml_view_2d(ctx0, batch_mask, Lk, 1, batch_mask->nb[1], (size_t)lane * batch_mask->nb[1]);
++            ggml_tensor* a = ggml_flash_attn_ext(ctx0, qperm, Kl, Vl, mask_lane, attn_scale, 0.0f, 0.0f);
++            a = ggml_reshape_2d(ctx0, a, hd * n_q, 1);
++            attn_all = attn_all ? ggml_concat(ctx0, attn_all, a, 1) : a;
++        }
++
++        ggml_tensor* out = ggml_mul_mat(ctx0, blk.attn_o_w, attn_all);
++        cur = ggml_add(ctx0, residual, out);
++
++        residual = cur;
++        h = ggml_rms_norm(ctx0, cur, eps);
++        h = ggml_mul(ctx0, h, blk.ffn_norm_w);
++        ggml_tensor* mlp = core_ffn::swiglu(ctx0, h, blk.ffn_gate_w, blk.ffn_up_w, blk.ffn_down_w);
++        cur = ggml_add(ctx0, residual, mlp);
++    }
++
++    cur = ggml_rms_norm(ctx0, cur, eps);
++    cur = ggml_mul(ctx0, cur, llm.final_norm_w);
++    cur = ggml_mul_mat(ctx0, llm.lm_head_w, cur);
++    ggml_set_name(cur, "logits");
++    ggml_set_output(cur);
++    ggml_build_forward_expand(gf, cur);
++    return {ctx0, gf};
++}
++
++// Run one lane's prefill (single-stream graph topology, T = prompt length)
++// against this lane's slice of the multi-lane KV cache. Returns malloc'd logits
++// of the last prompt row (vocab floats).
++static float* moss_diarize_run_llm_kv_prefill_lane(moss_diarize_context* ctx, int lane, const float* embeds,
++                                                   int n_prompt, int* out_vocab) {
++    if (!ctx || !embeds || n_prompt <= 0 || !ctx->kv_k || lane < 0 || lane >= ctx->kv_lanes)
++        return nullptr;
++    const auto& hp = ctx->model.hparams;
++    const int d = (int)hp.llm_dim;
++    const int vocab = (int)hp.llm_vocab_size;
++    const int Lk = n_prompt;
++    moss_built_graph bg = moss_diarize_build_llm_kv_graph(ctx, n_prompt, 0, /*last_token_only=*/true, 0,
++                                                          ctx->compute_meta.data(), ctx->compute_meta.size(), lane);
++    if (!bg.gf)
++        return nullptr;
++    ggml_cgraph* gf = bg.gf;
++    ggml_backend_sched_reset(ctx->sched);
++    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf))
++        return nullptr;
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "inputs_embeds"), embeds, 0,
++                            (size_t)d * n_prompt * sizeof(float));
++    std::vector<int32_t> positions(n_prompt);
++    for (int i = 0; i < n_prompt; i++)
++        positions[i] = i;
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "positions"), positions.data(), 0,
++                            (size_t)n_prompt * sizeof(int32_t));
++    ggml_tensor* mask_in = ggml_graph_get_tensor(gf, "causal_mask");
++    if (mask_in) {
++        std::vector<ggml_fp16_t> mask((size_t)Lk * n_prompt);
++        const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
++        const ggml_fp16_t neginf_h = ggml_fp32_to_fp16(-INFINITY);
++        for (int q = 0; q < n_prompt; q++)
++            for (int k = 0; k < Lk; k++)
++                mask[(size_t)q * Lk + k] = (k <= q) ? zero_h : neginf_h;
++        ggml_backend_tensor_set(mask_in, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
++    }
++    if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
++        fprintf(stderr, "moss_diarize: llm prefill failed (lane %d)\n", lane);
++        return nullptr;
++    }
++    ggml_tensor* logits_t = ggml_graph_get_tensor(gf, "logits");
++    if (!logits_t)
++        return nullptr;
++    float* result = (float*)malloc((size_t)vocab * sizeof(float));
++    ggml_backend_tensor_get(logits_t, result, 0, (size_t)vocab * sizeof(float));
++    if (out_vocab)
++        *out_vocab = vocab;
++    return result;
++}
++
++// One batched decode step: M lanes advance one token each. `positions[lane]`
++// is the cache row the new token is written at. Returns `vocab * M` floats,
++// lane-major (logits[lane*vocab + v]).
++static float* moss_diarize_run_llm_batched(moss_diarize_context* ctx, const float* embeds, int M,
++                                           const int32_t* positions, int* out_vocab) {
++    if (!ctx || !embeds || !positions || M < 2 || !ctx->kv_k || ctx->kv_lanes != M)
++        return nullptr;
++    const auto& hp = ctx->model.hparams;
++    const int d = (int)hp.llm_dim;
++    const int vocab = (int)hp.llm_vocab_size;
++    const int n_kv = (int)hp.llm_n_kv_heads;
++    const int Lk = ctx->kv_max_ctx;
++    for (int i = 0; i < M; i++)
++        if (positions[i] < 0 || positions[i] >= Lk)
++            return nullptr;
++
++    ggml_cgraph* gf = nullptr;
++    if (ctx->graph_reuse) {
++        auto* slot = moss_diarize_graph_get(ctx, /*kind=*/5, M, Lk, [ctx, M, Lk](uint8_t* arena, size_t size) {
++            return moss_diarize_build_llm_batched_graph(ctx, M, Lk, arena, size);
++        });
++        if (!slot) {
++            fprintf(stderr, "moss_diarize: llm batched graph cache failed\n");
++            return nullptr;
++        }
++        gf = slot->gf;
++    } else {
++        moss_built_graph bg = moss_diarize_build_llm_batched_graph(ctx, M, Lk, ctx->compute_meta.data(),
++                                                                   ctx->compute_meta.size());
++        if (!bg.gf)
++            return nullptr;
++        gf = bg.gf;
++    }
++    ggml_backend_sched_reset(ctx->sched);
++    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
++        fprintf(stderr, "moss_diarize: llm batched alloc failed\n");
++        return nullptr;
++    }
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "inputs_embeds"), embeds, 0,
++                            (size_t)d * M * sizeof(float));
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "positions"), positions, 0,
++                            (size_t)M * sizeof(int32_t));
++
++    std::vector<ggml_fp16_t> mask((size_t)Lk * M);
++    const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
++    const ggml_fp16_t neginf_h = ggml_fp32_to_fp16(-INFINITY);
++    for (int lane = 0; lane < M; lane++) {
++        const int pos = positions[lane];
++        for (int k = 0; k < Lk; k++)
++            mask[(size_t)lane * Lk + k] = (k <= pos) ? zero_h : neginf_h;
++    }
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "batch_mask"), mask.data(), 0,
++                            mask.size() * sizeof(ggml_fp16_t));
++
++    std::vector<int32_t> idx((size_t)n_kv * M);
++    for (int s = 0; s < n_kv * M; s++)
++        idx[s] = positions[s / n_kv];
++    ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "batch_kv_idx"), idx.data(), 0,
++                            idx.size() * sizeof(int32_t));
++
++    if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
++        fprintf(stderr, "moss_diarize: llm batched compute failed\n");
++        return nullptr;
++    }
++    ggml_tensor* logits_t = ggml_graph_get_tensor(gf, "logits");
++    if (!logits_t)
++        return nullptr;
++    float* result = (float*)malloc((size_t)vocab * M * sizeof(float));
++    ggml_backend_tensor_get(logits_t, result, 0, (size_t)vocab * M * sizeof(float));
++    if (out_vocab)
++        *out_vocab = vocab;
++    return result;
++}
++
+ // ===========================================================================
+ // Prompt builder — ChatML with system instruction + time markers
+ // ===========================================================================
+@@ -1779,23 +2086,7 @@ static char* moss_diarize_impl(struct moss_diarize_context* ctx, const float* sa
+     // 6. KV cache + prefill
+     const int max_new = ctx->max_new_tokens > 0 ? ctx->max_new_tokens : 1024;
+     int max_ctx = n_prompt + max_new;
+-    if (ctx->kv_k) {
+-        if (ctx->kv_max_ctx < max_ctx) {
+-            if (ctx->kv_buf)
+-                ggml_backend_buffer_free(ctx->kv_buf);
+-            if (ctx->kv_ctx)
+-                ggml_free(ctx->kv_ctx);
+-            ctx->kv_buf = nullptr;
+-            ctx->kv_ctx = nullptr;
+-            ctx->kv_k = nullptr;
+-            ctx->kv_v = nullptr;
+-            moss_diarize_kv_init(ctx, max_ctx);
+-        } else {
+-            moss_diarize_kv_reset(ctx);
+-        }
+-    } else {
+-        moss_diarize_kv_init(ctx, max_ctx);
+-    }
++    moss_diarize_kv_prepare(ctx, max_ctx, 1);
+ 
+     int vocab = 0;
+     float* logits = moss_diarize_run_llm_kv(ctx, text_embeds, n_prompt, 0, nullptr, &vocab);
+@@ -1928,6 +2219,234 @@ extern "C" int moss_diarize_transcribe_segments(struct moss_diarize_context* ctx
+     return n;
+ }
+ 
++// ---------------------------------------------------------------------------
++// Multi-slice batched transcribe (CRISPASR_MOSS_BATCH_DECODE)
++//
++// Runs `n_items` independent slices through one shared decode loop, M tokens
++// per LLM step. Returns 0 on success: out_lists[i] is a malloc'd array of
++// *out_counts[i] segments (caller frees each). Returns -1 on any failure so
++// the caller can fall back to the serial path.
++// ---------------------------------------------------------------------------
++extern "C" int moss_diarize_transcribe_segments_batch(struct moss_diarize_context* ctx, const float* const* samples,
++                                                      const int* n_samples, int n_items,
++                                                      struct moss_diarize_segment** out_lists, int* out_counts,
++                                                      int max_per_item) {
++    if (!ctx || !samples || !n_samples || n_items < 1 || !out_lists || !out_counts || max_per_item <= 0)
++        return -1;
++    if (ctx->beam_size > 1 || ctx->temperature > 0.0f)
++        return -1;
++    const auto& hp = ctx->model.hparams;
++    const int d_llm = (int)hp.llm_dim;
++    const int M = n_items;
++
++    struct prep_t {
++        float* embeds = nullptr;
++        int n_prompt = 0;
++    };
++    std::vector<prep_t> prep(M);
++    auto cleanup_prep = [&]() {
++        for (auto& q : prep) {
++            free(q.embeds);
++            q.embeds = nullptr;
++        }
++    };
++    auto fail = [&]() {
++        cleanup_prep();
++        return -1;
++    };
++
++    int max_prompt = 0;
++    for (int i = 0; i < M; i++) {
++        const float* s = samples[i];
++        const int ns = n_samples[i];
++        if (!s || ns <= 0)
++            return fail();
++        const float audio_duration_s = (float)ns / (float)hp.sample_rate;
++        int T_enc = 0, enc_d = 0;
++        float* encoder_out = nullptr;
++        {
++            moss_diarize_bench_stage _b("encoder");
++            encoder_out = moss_diarize_run_encoder(ctx, s, ns, &T_enc, &enc_d);
++        }
++        if (!encoder_out)
++            return fail();
++        int adapt_T = 0, adapt_d = 0;
++        float* audio_embeds = nullptr;
++        {
++            moss_diarize_bench_stage _b("adaptor");
++            audio_embeds = moss_diarize_run_adaptor(ctx, encoder_out, T_enc, enc_d, &adapt_T, &adapt_d);
++        }
++        free(encoder_out);
++        if (!audio_embeds)
++            return fail();
++        std::vector<int32_t> prompt_ids = moss_diarize_build_prompt(ctx, adapt_T, audio_duration_s);
++        const int n_prompt = (int)prompt_ids.size();
++        float* embeds = moss_diarize_embed_tokens(ctx, prompt_ids.data(), n_prompt);
++        if (!embeds) {
++            free(audio_embeds);
++            return fail();
++        }
++        int audio_idx = 0;
++        for (int pos = 0; pos < n_prompt; pos++) {
++            if (prompt_ids[pos] == (int32_t)hp.audio_pad_id && audio_idx < adapt_T) {
++                memcpy(embeds + (size_t)pos * d_llm, audio_embeds + (size_t)audio_idx * d_llm,
++                       (size_t)d_llm * sizeof(float));
++                audio_idx++;
++            }
++        }
++        free(audio_embeds);
++        prep[i].embeds = embeds;
++        prep[i].n_prompt = n_prompt;
++        if (n_prompt > max_prompt)
++            max_prompt = n_prompt;
++    }
++
++    const int max_new = ctx->max_new_tokens > 0 ? ctx->max_new_tokens : 1024;
++    const int gran = 128;
++    const int need = max_prompt + max_new;
++    const int Lk = ((need + gran - 1) / gran) * gran;
++    if (!moss_diarize_kv_prepare(ctx, Lk, M))
++        return fail();
++
++    std::vector<std::vector<int32_t>> generated(M);
++    std::vector<int> pos(M, 0);
++    std::vector<bool> done(M, false);
++    moss_diarize_bench_stage _b_total("total");
++    {
++        moss_diarize_bench_stage _b("batch_llm");
++        int vocab = 0;
++        for (int i = 0; i < M; i++) {
++            int v = 0;
++            float* logits =
++                moss_diarize_run_llm_kv_prefill_lane(ctx, i, prep[i].embeds, prep[i].n_prompt, &v);
++            free(prep[i].embeds);
++            prep[i].embeds = nullptr;
++            if (!logits)
++                return fail();
++            vocab = v;
++            int best = -1;
++            float best_val = -std::numeric_limits<float>::infinity();
++            for (int j = 0; j < v; j++)
++                if (std::isfinite(logits[j]) && logits[j] > best_val) {
++                    best_val = logits[j];
++                    best = j;
++                }
++            free(logits);
++            if (best < 0)
++                return fail();
++            if (best == (int)hp.im_end_id) {
++                done[i] = true;
++                continue;
++            }
++            generated[i].push_back(best);
++            if ((int)generated[i].size() >= max_new)
++                done[i] = true;
++        }
++
++        std::vector<int32_t> ids(M), positions(M);
++        bool dec_ok = true;
++        while (true) {
++            bool any = false;
++            for (int i = 0; i < M; i++) {
++                if (!done[i]) {
++                    const int feed_pos = prep[i].n_prompt + (int)generated[i].size() - 1;
++                    if (feed_pos >= Lk) {
++                        done[i] = true;
++                        continue;
++                    }
++                    ids[i] = generated[i].back();
++                    positions[i] = feed_pos;
++                    any = true;
++                } else {
++                    ids[i] = 0;
++                    positions[i] = 0;
++                }
++            }
++            if (!any)
++                break;
++            float* e = moss_diarize_embed_tokens(ctx, ids.data(), M);
++            if (!e) {
++                dec_ok = false;
++                break;
++            }
++            int v = 0;
++            float* logits = moss_diarize_run_llm_batched(ctx, e, M, positions.data(), &v);
++            free(e);
++            if (!logits) {
++                dec_ok = false;
++                break;
++            }
++            for (int i = 0; i < M; i++) {
++                if (done[i])
++                    continue;
++                const float* lg = logits + (size_t)i * v;
++                int best = -1;
++                float best_val = -std::numeric_limits<float>::infinity();
++                for (int j = 0; j < v; j++)
++                    if (std::isfinite(lg[j]) && lg[j] > best_val) {
++                        best_val = lg[j];
++                        best = j;
++                    }
++                if (best < 0) {
++                    dec_ok = false;
++                    break;
++                }
++                if (best == (int)hp.im_end_id) {
++                    done[i] = true;
++                    continue;
++                }
++                generated[i].push_back(best);
++                if ((int)generated[i].size() >= max_new)
++                    done[i] = true;
++            }
++            free(logits);
++            if (!dec_ok)
++                break;
++        }
++        if (!dec_ok)
++            return fail();
++    }
++
++    // Detokenize + n-gram loop fix + parse, mirroring moss_diarize_impl.
++    for (int i = 0; i < M; i++) {
++        std::string result;
++        for (int id : generated[i]) {
++            const char* t = moss_diarize_token_text(ctx, id);
++            if (t)
++                result += core_bpe::token_bytes_to_utf8(t);
++        }
++        if (ctx->params.verbosity >= 1)
++            fprintf(stderr, "moss_diarize: %zu tokens: \"%s\"\n", generated[i].size(), result.c_str());
++        {
++            const char* no_fix = std::getenv("CRISPASR_MOSS_DIARIZE_NO_LOOPFIX");
++            if (!(no_fix && no_fix[0] == '1')) {
++                std::string fixed = core_ngram::fix_loops(result);
++                if (fixed != result && ctx->params.verbosity >= 1)
++                    fprintf(stderr, "moss_diarize: collapsed n-gram loop(s) (%zu → %zu chars)\n", result.size(),
++                            fixed.size());
++                result = std::move(fixed);
++            }
++        }
++        auto segs = moss_diarize_parse_output(result);
++        const int n = std::min((int)segs.size(), max_per_item);
++        struct moss_diarize_segment* arr =
++            (struct moss_diarize_segment*)calloc(n > 0 ? (size_t)n : 1, sizeof(struct moss_diarize_segment));
++        if (!arr) {
++            for (int k = 0; k < i; k++) {
++                free(out_lists[k]);
++                out_lists[k] = nullptr;
++                out_counts[k] = 0;
++            }
++            return -1;
++        }
++        for (int k = 0; k < n; k++)
++            arr[k] = segs[k];
++        out_lists[i] = arr;
++        out_counts[i] = n;
++    }
++    return 0;
++}
++
+ // ===========================================================================
+ // Hotwords / beam size setters
+ // ===========================================================================
+diff --git a/src/moss_transcribe_diarize.h b/src/moss_transcribe_diarize.h
+index b272e6a00..dfaf66eba 100644
+--- a/src/moss_transcribe_diarize.h
++++ b/src/moss_transcribe_diarize.h
+@@ -56,6 +56,15 @@ char* moss_diarize_transcribe(struct moss_diarize_context* ctx, const float* sam
+ int moss_diarize_transcribe_segments(struct moss_diarize_context* ctx, const float* samples, int n_samples,
+                                      struct moss_diarize_segment* out_segments, int max_segments);
+ 
++// Multi-slice batched decode: runs n_items independent slices through a shared
++// decode loop (M tokens per LLM step). Returns 0 on success and fills
++// out_lists[i] (malloc'd, caller frees each) with *out_counts[i] segments;
++// returns -1 on failure so the caller can fall back to the serial API.
++int moss_diarize_transcribe_segments_batch(struct moss_diarize_context* ctx, const float* const* samples,
++                                           const int* n_samples, int n_items,
++                                           struct moss_diarize_segment** out_lists, int* out_counts,
++                                           int max_per_item);
++
+ // Set hotwords for prompt injection (comma-separated). Pass NULL to clear.
+ void moss_diarize_set_hotwords(struct moss_diarize_context* ctx, const char* hotwords);
+ 
