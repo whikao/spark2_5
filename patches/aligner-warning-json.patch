@@ -1,0 +1,193 @@
+diff --git a/examples/cli/crispasr_aligner_cli.cpp b/examples/cli/crispasr_aligner_cli.cpp
+index e6f809dd3..a703e7435 100755
+--- a/examples/cli/crispasr_aligner_cli.cpp
++++ b/examples/cli/crispasr_aligner_cli.cpp
+@@ -9,10 +9,10 @@
+ 
+ std::vector<crispasr_word> crispasr_ctc_align(const std::string& aligner_model, const std::string& transcript,
+                                               const float* samples, int n_samples, int64_t t_offset_cs, int n_threads,
+-                                              bool* out_load_failed) {
++                                              bool* out_load_failed, std::vector<std::string>* out_warnings) {
+     std::vector<crispasr_word> out;
+-    auto lib =
+-        crispasr_align_words(aligner_model, transcript, samples, n_samples, t_offset_cs, n_threads, out_load_failed);
++    auto lib = crispasr_align_words(aligner_model, transcript, samples, n_samples, t_offset_cs, n_threads,
++                                    out_load_failed, /*chunk_seconds=*/30, out_warnings);
+     out.reserve(lib.size());
+     for (auto& w : lib) {
+         crispasr_word cw;
+diff --git a/examples/cli/crispasr_aligner_cli.h b/examples/cli/crispasr_aligner_cli.h
+index 86ee65567..2959f6944 100755
+--- a/examples/cli/crispasr_aligner_cli.h
++++ b/examples/cli/crispasr_aligner_cli.h
+@@ -17,4 +17,5 @@
+ // required aligner even when native word timestamps would mask the failure.
+ std::vector<crispasr_word> crispasr_ctc_align(const std::string& aligner_model, const std::string& transcript,
+                                               const float* samples, int n_samples, int64_t t_offset_cs, int n_threads,
+-                                              bool* out_load_failed = nullptr);
++                                              bool* out_load_failed = nullptr,
++                                              std::vector<std::string>* out_warnings = nullptr);
+diff --git a/examples/cli/crispasr_backend.h b/examples/cli/crispasr_backend.h
+index 9ea1f3b4b..2f1dc0171 100644
+--- a/examples/cli/crispasr_backend.h
++++ b/examples/cli/crispasr_backend.h
+@@ -68,6 +68,12 @@ struct crispasr_segment {
+     int chunk_id = -1;
+     std::vector<crispasr_word> words;   // may be empty
+     std::vector<crispasr_token> tokens; // may be empty
++    // Forced-aligner collapse warnings attached to this segment (same text as
++    // the stderr `crispasr[aligner]: WARNING:` lines). Empty when clean.
++    std::vector<std::string> alignment_warning;
++    // True when an aligner was requested, the segment has text, but no words
++    // could be attached (e.g. music-only slice where the aligner returns none).
++    bool words_missing = false;
+     // Multi-task ASR metadata (SenseVoice and similar). Empty when the
+     // backend doesn't emit them. There is deliberately no `emotion` field:
+     // inferring emotions from voice is an emotion recognition system under
+diff --git a/examples/cli/crispasr_output.cpp b/examples/cli/crispasr_output.cpp
+index 8675e8ec2..f76964887 100644
+--- a/examples/cli/crispasr_output.cpp
++++ b/examples/cli/crispasr_output.cpp
+@@ -834,6 +834,17 @@ bool crispasr_write_json(const std::string& path, const std::vector<crispasr_seg
+             }
+             f << "      ]";
+         }
++        if (!s.alignment_warning.empty()) {
++            f << ",\n      \"alignment_warning\": [\n";
++            for (size_t j = 0; j < s.alignment_warning.size(); j++) {
++                f << "        \"" << json_escape(s.alignment_warning[j]) << "\""
++                  << (j + 1 < s.alignment_warning.size() ? "," : "") << "\n";
++            }
++            f << "      ]";
++        }
++        if (s.words_missing) {
++            f << ",\n      \"words_missing\": true";
++        }
+         f << "\n    }" << (i + 1 < segs.size() ? "," : "") << "\n";
+     }
+     f << "  ]\n";
+diff --git a/examples/cli/crispasr_run.cpp b/examples/cli/crispasr_run.cpp
+index d71bafc30..1760d7fa4 100644
+--- a/examples/cli/crispasr_run.cpp
++++ b/examples/cli/crispasr_run.cpp
+@@ -741,8 +741,10 @@ static bool crispasr_align_slice_segments(const std::string& aligner_model, cons
+     if (targets.empty() || range_end <= range_start)
+         return false;
+ 
++    std::vector<std::string> warnings;
+     auto aligned = crispasr_align_words(aligner_model, transcript, samples.data() + range_start,
+-                                        range_end - range_start, offset_cs, n_threads, out_load_failed);
++                                        range_end - range_start, offset_cs, n_threads, out_load_failed,
++                                        /*chunk_seconds=*/30, &warnings);
+     if (aligned.size() != expected_words) {
+         fprintf(stderr, "crispasr[aligner]: slice returned %zu units for %zu inputs; keeping ASR timestamps\n",
+                 aligned.size(), expected_words);
+@@ -778,6 +780,8 @@ static bool crispasr_align_slice_segments(const std::string& aligner_model, cons
+         }
+         seg.t0 = seg.words.front().t0;
+         seg.t1 = seg.words.back().t1;
++        if (!warnings.empty())
++            seg.alignment_warning = warnings;
+     }
+     return true;
+ }
+@@ -1537,17 +1541,25 @@ int process_one_input(CrispasrBackend& backend, const std::string& fname_inp, co
+                 const auto range = crispasr_alignment_audio_range(seg.t0, seg.t1, 0, (int)samples.size(), SR);
+                 if (range.valid()) {
+                     bool load_failed = false;
++                    std::vector<std::string> warnings;
+                     auto words =
+                         crispasr_ctc_align(params.aligner_model, seg.text, samples.data() + range.start,
+-                                           range.end - range.start, range.offset_cs, params.n_threads, &load_failed);
++                                           range.end - range.start, range.offset_cs, params.n_threads, &load_failed,
++                                           &warnings);
+                     aligner_load_failed = aligner_load_failed || load_failed;
+                     if (crispasr_words_have_positive_span(words)) {
+                         seg.t0 = words.front().t0;
+                         seg.t1 = words.back().t1;
+                         seg.words = std::move(words);
++                        if (!warnings.empty())
++                            seg.alignment_warning = warnings;
+                     }
+                 }
+             }
++            for (auto& seg : segs) {
++                if (!seg.text.empty() && seg.words.empty())
++                    seg.words_missing = true;
++            }
+         }
+ 
+         // Issue #267: diarize the stitched result AFTER alignment so
+@@ -1887,6 +1899,10 @@ int process_one_input(CrispasrBackend& backend, const std::string& fname_inp, co
+             crispasr_align_slice_segments(params.aligner_model, samples, sl.start, sl.end, sl.t0_cs, params.n_threads,
+                                           params.force_aligner, segs, &load_failed);
+             aligner_load_failed = aligner_load_failed || load_failed;
++            for (auto& seg : segs) {
++                if (!seg.text.empty() && seg.words.empty())
++                    seg.words_missing = true;
++            }
+         }
+ 
+         // Issue #267: diarize AFTER alignment so word timestamps (native
+@@ -6103,6 +6119,10 @@ int crispasr_run_backend(const whisper_params& params_in) {
+             if (want_align) {
+                 crispasr_align_slice_segments(params.aligner_model, samples, sl.start, sl.end, sl.t0_cs,
+                                                params.n_threads, params.force_aligner, segs);
++                for (auto& seg : segs) {
++                    if (!seg.text.empty() && seg.words.empty())
++                        seg.words_missing = true;
++                }
+             }
+ 
+             // Issue #267: diarize AFTER alignment so word timestamps
+diff --git a/src/crispasr_aligner.cpp b/src/crispasr_aligner.cpp
+index aed547b56..8dc2516fe 100644
+--- a/src/crispasr_aligner.cpp
++++ b/src/crispasr_aligner.cpp
+@@ -653,7 +653,8 @@ std::vector<CrispasrAlignedSegment> crispasr_group_aligned_segments(const std::v
+ // timestamps; a wrong auto-repair would be just as invisible as the collapse.
+ // Opt in to repair with CRISPASR_ALIGN_SENTINEL_REDISTRIBUTE=1, or turn the
+ // whole check off with CRISPASR_ALIGN_SENTINEL=0.
+-static void align_sentinel_check(std::vector<CrispasrAlignedWord>& words, int n_samples, int64_t t_offset_cs) {
++static void align_sentinel_check(std::vector<CrispasrAlignedWord>& words, int n_samples, int64_t t_offset_cs,
++                                 std::vector<std::string>* out_warnings = nullptr) {
+     if (words.empty())
+         return;
+     {
+@@ -678,6 +679,8 @@ static void align_sentinel_check(std::vector<CrispasrAlignedWord>& words, int n_
+         return;
+ 
+     fprintf(stderr, "crispasr[aligner]: WARNING: %s\n", core_align_sentinel::describe(a).c_str());
++    if (out_warnings)
++        out_warnings->push_back(core_align_sentinel::describe(a));
+ 
+     const char* fix = std::getenv("CRISPASR_ALIGN_SENTINEL_REDISTRIBUTE");
+     if (!(fix && fix[0] == '1'))
+@@ -701,10 +704,11 @@ static std::vector<CrispasrAlignedWord> align_words_impl(const std::string& alig
+ 
+ std::vector<CrispasrAlignedWord> crispasr_align_words(const std::string& aligner_model, const std::string& transcript,
+                                                       const float* samples, int n_samples, int64_t t_offset_cs,
+-                                                      int n_threads, bool* out_load_failed, int chunk_seconds) {
++                                                      int n_threads, bool* out_load_failed, int chunk_seconds,
++                                                      std::vector<std::string>* out_warnings) {
+     std::vector<CrispasrAlignedWord> out = align_words_impl(aligner_model, transcript, samples, n_samples, t_offset_cs,
+                                                             n_threads, out_load_failed, chunk_seconds);
+-    align_sentinel_check(out, n_samples, t_offset_cs);
++    align_sentinel_check(out, n_samples, t_offset_cs, out_warnings);
+     return out;
+ }
+ 
+diff --git a/src/crispasr_aligner.h b/src/crispasr_aligner.h
+index 849653f87..4cf1b6edd 100755
+--- a/src/crispasr_aligner.h
++++ b/src/crispasr_aligner.h
+@@ -133,7 +133,8 @@ std::vector<CrispasrAlignedSegment> crispasr_group_aligned_segments(const std::v
+ std::vector<CrispasrAlignedWord> crispasr_align_words(const std::string& aligner_model, const std::string& transcript,
+                                                       const float* samples, int n_samples, int64_t t_offset_cs,
+                                                       int n_threads, bool* out_load_failed = nullptr,
+-                                                      int chunk_seconds = 30);
++                                                      int chunk_seconds = 30,
++                                                      std::vector<std::string>* out_warnings = nullptr);
+ 
+ struct CrispasrUltraAlignedWord {
+     std::string text;
