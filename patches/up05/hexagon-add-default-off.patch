@@ -1,0 +1,13 @@
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index 56266fd..ac30609 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -3153,7 +3153,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+         if (supp && op->op == GGML_OP_ADD) {
+             static const int add_fallback_mode = []() {
+                 const char * s = getenv("GGML_HEXAGON_ADD_FALLBACK");
+-                if (!s || !*s) return 3;
++                if (!s || !*s) return 0;  // default off: matmul+add fusion fix makes the fallback unnecessary
+                 if (s[0] == 'd') return 2;                     // diag == all + dump
+                 if (s[0] == 'b' && s[1] == '0') return 3;
+                 if (s[0] == 'b' && s[1] == '1') return 4;

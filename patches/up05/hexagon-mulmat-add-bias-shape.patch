@@ -1,0 +1,26 @@
+diff --git a/src/ggml-hexagon/htp-kparams.cpp b/src/ggml-hexagon/htp-kparams.cpp
+index 6d365b8..39292e9 100644
+--- a/src/ggml-hexagon/htp-kparams.cpp
++++ b/src/ggml-hexagon/htp-kparams.cpp
+@@ -1086,6 +1086,21 @@ bool htp_kparams_solve_matmul_add(
+     const struct ggml_tensor * dst,
+     struct htp_mm_kernel_params * kparams
+ ) {
++    // The fused matmul+bias kernels only apply src2 as a bias along the output
++    // column axis (dst->ne[0]): either a per-column bias [dst->ne[0], 1, 1, 1]
++    // or a full same-shape tensor. A broadcast along dim0 (e.g. [1, N], as in
++    // whisper's conv bias add) is misread by the kernels (they index src2 by
++    // output column and can read past the end of src2), so reject the fusion
++    // and let the ADD run as its own op (the standalone binary kernel handles
++    // that broadcast correctly).
++    if (src2) {
++        const bool same_shape = ggml_are_same_shape(src2, dst);
++        const bool col_bias   = src2->ne[0] == dst->ne[0] &&
++                                src2->ne[1] == 1 && src2->ne[2] == 1 && src2->ne[3] == 1;
++        if (!same_shape && !col_bias) {
++            return false;
++        }
++    }
+     if (htp_matmul_add_can_collapse(src0, src1, src2, dst)) {
+         const ggml_tensor src1_collapsed = htp_tensor_collapse_rows(src1);
+         const ggml_tensor dst_collapsed  = htp_tensor_collapse_rows(dst);

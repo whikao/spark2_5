@@ -1,0 +1,409 @@
+# 为 Android ARM64 构建 CrispASR（含 ggml-hexagon）：上游最新源码 + 全部任务补丁
+# + HTP ADD 根因修复（MUL_MAT+ADD 融合 bias 形状校验）+ 回退默认关闭
+# + qwen3-fast 补丁集（crispconv 包的 conv-direct / decode step-graph，rebased 到最新上游）。
+#
+# 根因（addprobe 设备实测 + 代码定位）：
+#   独立 HTP ADD（[T,D]+[1,D]）110 形状自测全对；whisper 错在 encoder conv1/conv2
+#   的 bias ADD 被融合进 MUL_MAT_ADD（htp_kparams_solve_matmul_add 不校验 src2
+#   形状/广播方向），融合内核按输出列 ne0 索引 bias，对 whisper 的 [1,N] bias
+#   越界乱读。补丁 10 拒绝这种不合法的融合，让 ADD 走独立 HTP SCALAR 内核。
+#   补丁 11 把 GGML_HEXAGON_ADD_FALLBACK 默认值从 b0 改为 off（仍可显式 b0/b1/all/f16/diag）。
+#
+# 基线：上游 CrispStrobe/CrispASR 05c199925a4f01d431c985546af5fed22eb92287
+#       (ggml fa1daac09eb206e3d92a34c4c5711f28cd33951c)
+# 补丁（patches/up05/）：
+#   1 hexagon-dcache-line64.patch      hexagon 平台必需（cache line 错位乱码）
+#   2 moss-diarize-all.patch           moss conv2d-direct / GQA_NATIVE / enc bench /
+#                                      enc K/V F16 / graph reuse / graph rebind fix
+#   3 kv-read-nocont.patch             CRISPASR_KV_READ_NOCONT 兼容最新 attention.h
+#   4 whisper-htp-kv-cpy-view.patch    whisper HTP KV CPY 同形 2D view（修 abort）
+#   5 hexagon-add-fallback.patch       HTP ADD 回退（修 thewhisper 等 HTP 输出乱码）
+#   6 qwen3-step-graph-cache.patch     qwen3 T=1 解码图分桶缓存（CRISPASR_QWEN3_STEP_GRAPH=1）
+#   7 ggml-cpu-flash-attn-mask-no-splitkv.patch  带 mask 的 CPU flash-attn 不走 split-KV
+#   8 crisp-audio-conv2d-direct-62fc6680.patch   audio conv -> GGML_OP_CONV_2D（生效路径）
+#   9 qwen3-asr-conv2d-direct.patch              audio conv -> GGML_OP_CONV_2D（qwen3 兜底）
+#  10 hexagon-mulmat-add-bias-shape.patch       拒绝 MUL_MAT_ADD 融合中不合法的 src2 bias
+#                                               （[1,N] 等沿 ne0 广播；内核只支持 [M,1]/同形）
+#  11 hexagon-add-default-off.patch             ADD 回退默认改为 off（增量，基于补丁 5）
+#
+# 补丁 5 的由来（设备实测）：
+#   CPU 基线（-ng）输出正确；GELU 回退到 CPU 后仍乱码（且 40s，变慢）；
+#   ADD 强制回退到 CPU 后输出与 CPU 基线逐字一致，且 6.58s（9.1x realtime）。
+#   结论：坏在 HTP 上的 ADD（与 whisper.cpp hexagon fork 中
+#   "broadcast / non-contiguous / non-F32 ADD broken on HTP" 一致）。
+#   补丁 5 在 ggml_backend_hexagon_device_supports_op 里按
+#   GGML_HEXAGON_ADD_FALLBACK 过滤：
+#     b0（默认）   : 只回退 F32 的 dim0 广播 ADD（[T,D]+[1,D]）
+#     b1           : 只回退 F32 的 dim1 广播 ADD（[D,T]+[D,1]）
+#     all / 2      : 仅连续同形 F32 ADD 留在 HTP，其余回退 CPU
+#     f16 / 1        : 只回退非 F32 ADD（moss 不受影响，可用于验证）
+#     off / 0        : 不启用（旧行为）
+#
+# 与原 whisperfix / latest-patched / vanilla / qwen3-fast / qwen3-stepgraph / latest-qwenfast 等 release 完全独立，不覆盖旧包。
+
+name: Build CrispASR Android + Hexagon (latest upstream + all patches + MUL_MAT_ADD bias fusion fix + qwen3 fast)
+
+on:
+  workflow_dispatch:
+    inputs:
+      crispasr_ref:
+        description: "CrispASR commit / tag / branch"
+        required: false
+        default: "05c199925a4f01d431c985546af5fed22eb92287"
+      dump_on_fail:
+        description: "失败时打印构建日志（1=开）"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_FILE: crispasr-android-hexagon-latest-addfusionfix.tar.gz
+  RELEASE_TAG: crispasr-android-hexagon-latest-addfusionfix
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout CrispASR (with ggml submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: CrispStrobe/CrispASR
+          ref: ${{ inputs.crispasr_ref }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Apply Hexagon dcache line-granularity fix (patches/up05)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/hexagon-dcache-line64.patch"
+          PATCH=/tmp/hexagon-dcache-line64.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -8 "$PATCH"
+          git -C ggml apply --verbose "$PATCH"
+          git -C ggml diff --stat
+          grep -q 'const uint32_t line = 64;' ggml/src/ggml-hexagon/htp/hex-utils.h
+          ! grep -q 'i += HEX_L2_LINE_SIZE' ggml/src/ggml-hexagon/htp/hex-utils.h
+          echo "dcache patch applied on ggml $(git -C ggml rev-parse --short HEAD)"
+
+      - name: Apply moss-diarize all patches (rebased for latest upstream)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/moss-diarize-all.patch"
+          PATCH=/tmp/moss-diarize-all.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_MOSS_CONV_DIRECT' src/moss_transcribe_diarize.cpp
+          grep -q 'CRISPASR_MOSS_GQA_MODE' src/moss_transcribe_diarize.cpp
+          grep -q 'moss_diarize_bench_stage _b("enc_graph")' src/moss_transcribe_diarize.cpp
+          grep -q 'CRISPASR_MOSS_ENC_KV_F16' src/moss_transcribe_diarize.cpp
+          grep -q 'CRISPASR_MOSS_GRAPH_REUSE' src/moss_transcribe_diarize.cpp
+          grep -q 'graph_slot\* active_slot = nullptr;' src/moss_transcribe_diarize.cpp
+          grep -q 'static bool moss_diarize_sched_alloc' src/moss_transcribe_diarize.cpp
+          grep -q 'ggml_backend_sched_reserve(ctx->sched, gf)' src/moss_transcribe_diarize.cpp
+          test "$(grep -c 'moss_diarize_sched_alloc(ctx' src/moss_transcribe_diarize.cpp)" = "4"
+          grep -q 'thread_local std::vector<float> twiddle;' src/moss_transcribe_diarize.cpp
+          ! grep -q 'ggml_context_ptr ctx0_owner' src/moss_transcribe_diarize.cpp
+          echo "moss-diarize all patches applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Apply kv-read-nocont patch (rebased for latest attention.h)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/kv-read-nocont.patch"
+          PATCH=/tmp/kv-read-nocont.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_KV_READ_NOCONT' src/core/attention.h
+          grep -q 's_kv_read_nocont' src/core/attention.h
+          echo "kv-read-nocont patch applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Apply whisper HTP KV cache CPY same-shape view fix
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/whisper-htp-kv-cpy-view.patch"
+          PATCH=/tmp/whisper-htp-kv-cpy-view.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'ggml_view_2d(ctx0, kv_pad.k, n_state, n_ctx' src/crispasr.cpp
+          grep -q 'ggml_view_2d(ctx0, kv_pad.v, n_state, n_ctx' src/crispasr.cpp
+          grep -q 'ggml_view_2d(ctx0, wstate.kv_cross.k, n_state, n_ctx' src/crispasr.cpp
+          grep -q 'ggml_view_2d(ctx0, wstate.kv_cross.v, n_state, n_ctx' src/crispasr.cpp
+          grep -q 'ggml_view_2d(ctx0, kv_self.k, n_state, n_tokens' src/crispasr.cpp
+          grep -q 'ggml_view_2d(ctx0, kv_self.v, n_state, n_tokens' src/crispasr.cpp
+          ! grep -q 'ggml_view_1d(ctx0, kv_pad.k' src/crispasr.cpp
+          ! grep -q 'ggml_view_1d(ctx0, wstate.kv_cross.k' src/crispasr.cpp
+          echo "whisper HTP KV cpy view fix applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Apply HTP ADD broadcast/F16 fallback fix (SM8850 v81)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/hexagon-add-fallback.patch"
+          PATCH=/tmp/hexagon-add-fallback.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git -C ggml apply --verbose "$PATCH"
+          git diff --stat -- ggml
+          grep -q 'GGML_HEXAGON_ADD_FALLBACK' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          grep -q 'add_fallback_diag' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          grep -q 'ADD_FALLBACK\[' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          grep -q 'only F32 ADD broadcast on dim0' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          grep -q "s\[0\] == 'b' && s\[1\] == '0'" ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          echo "HTP ADD fallback patch applied on ggml $(git -C ggml rev-parse --short HEAD)"
+
+      - name: Apply HTP MUL_MAT_ADD bias-shape fusion guard (SM8850 v81)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/hexagon-mulmat-add-bias-shape.patch"
+          PATCH=/tmp/hexagon-mulmat-add-bias-shape.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git -C ggml apply --verbose "$PATCH"
+          git -C ggml diff --stat
+          grep -q 'col_bias' ggml/src/ggml-hexagon/htp-kparams.cpp
+          grep -q 'reject the fusion' ggml/src/ggml-hexagon/htp-kparams.cpp
+          echo "MUL_MAT_ADD bias-shape fusion guard applied on ggml $(git -C ggml rev-parse --short HEAD)"
+
+      - name: Apply ADD fallback default-off delta patch
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/hexagon-add-default-off.patch"
+          PATCH=/tmp/hexagon-add-default-off.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git -C ggml apply --verbose "$PATCH"
+          git -C ggml diff --stat
+          grep -q 'if (!s || !\*s) return 0;  // default off' ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          echo "ADD fallback default-off delta applied on ggml $(git -C ggml rev-parse --short HEAD)"
+
+      - name: Apply qwen3 step-graph cache patch (latest upstream)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/qwen3-step-graph-cache.patch"
+          PATCH=/tmp/qwen3-step-graph-cache.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_QWEN3_STEP_GRAPH' src/qwen3_asr.cpp
+          grep -q 'CRISPASR_QWEN3_STEP_BUCKET' src/qwen3_asr.cpp
+          grep -q 'qwen3_asr_step_release_sched_tensors' src/qwen3_asr.cpp
+          grep -q 'ggml_backend_buffer_clear(ctx->kv_buf, 0)' src/qwen3_asr.cpp
+          echo "qwen3 step-graph patch applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Apply ggml-cpu flash-attn masked decode fix
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/ggml-cpu-flash-attn-mask-no-splitkv.patch"
+          PATCH=/tmp/ggml-cpu-flash-attn-mask-no-splitkv.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git -C ggml apply --verbose "$PATCH"
+          git -C ggml diff --stat
+          grep -q '!use_ref && !kv_rows && !dst->src\[3\]' ggml/src/ggml-cpu/ops.cpp
+          echo "ggml-cpu flash-attn fix applied on ggml $(git -C ggml rev-parse --short HEAD)"
+
+      - name: Apply audio conv2d-direct lowering (crisp_audio)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/crisp-audio-conv2d-direct-62fc6680.patch"
+          PATCH=/tmp/crisp-audio-conv2d-direct-62fc6680.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISP_AUDIO_CONV_DIRECT' crisp_audio/src/audio_tower.cpp
+          grep -q 'ggml_conv_2d_direct(g, kernel, input, 2, 2, 1, 1, 1, 1)' crisp_audio/src/audio_tower.cpp
+          echo "audio conv2d-direct (crisp_audio) applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Apply audio conv2d-direct lowering (qwen3_asr fallback)
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/patches/up05/qwen3-asr-conv2d-direct.patch"
+          PATCH=/tmp/qwen3-asr-conv2d-direct.patch
+          echo "fetching $PATCH_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH"
+          sha256sum "$PATCH"
+          head -5 "$PATCH"
+          git apply --verbose "$PATCH"
+          git diff --stat
+          grep -q 'CRISPASR_QWEN3_ASR_CONV_DIRECT' src/qwen3_asr.cpp
+          grep -q 'ggml_conv_2d_direct(c0, w, x, 2, 2, 1, 1, 1, 1)' src/qwen3_asr.cpp
+          echo "audio conv2d-direct (qwen3_asr fallback) applied on crispasr $(git rev-parse --short HEAD)"
+
+      - name: Record upstream commits
+        run: |
+          echo "CRISPASR_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "GGML_SHA=$(git -C ggml rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='crispasr %h %s'
+          git -C ggml log -1 --format='ggml %h %s'
+
+      - name: Build (Snapdragon toolchain image)
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -e CRISPASR_SHA="${{ env.CRISPASR_SHA }}" \
+            -e GGML_SHA="${{ env.GGML_SHA }}" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc '
+              set -euo pipefail
+              cd /workspace
+
+              echo "=== toolchain env ==="
+              echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+              echo "HEXAGON_SDK_ROOT=$HEXAGON_SDK_ROOT"
+              echo "HEXAGON_TOOLS_ROOT=$HEXAGON_TOOLS_ROOT"
+
+              rm -rf build-android pkg
+
+              echo "=== configure ==="
+              cmake -S . -B build-android -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=arm64-v8a \
+                -DANDROID_PLATFORM=android-28 \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+                -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+                -DGGML_HEXAGON=ON \
+                -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+                -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+                -DPREBUILT_LIB_DIR="toolv21_v81" \
+                -DGGML_NATIVE=OFF \
+                -DGGML_CPU_ARM_ARCH="armv8.6-a+dotprod+i8mm+sve2+sme2" \
+                -DGGML_OPENMP=ON \
+                -DCRISPASR_BUILD_TESTS=OFF \
+                -DCRISPASR_BUILD_SERVER=OFF \
+                -DCRISPASR_CURL=OFF \
+              || { echo "=== configure FAILED ==="; exit 4; }
+
+              echo "=== build: crispasr ==="
+              cmake --build build-android --target crispasr -j"$(nproc)" || { echo "=== build FAILED ==="; exit 5; }
+
+              echo "=== build HTP skels ==="
+              cmake --build build-android --target htp-v73 htp-v75 htp-v79 htp-v81 -j"$(nproc)" \
+                || echo "!!! skel 构建失败（继续看产物）"
+
+              echo "=== collect ==="
+              mkdir -p pkg/bin pkg/lib
+              cp build-android/bin/crispasr pkg/bin/ 2>/dev/null || find build-android -name crispasr -type f -exec cp {} pkg/bin/ \;
+              find build-android -name "*.so" -type f -exec cp -n {} pkg/lib/ \; 2>/dev/null || true
+              OMPLIB=$(find "$ANDROID_NDK_ROOT" -path "*/linux/aarch64/libomp.so" -type f 2>/dev/null | head -1)
+              echo "libomp: ${OMPLIB:-（未找到）}"
+              [ -n "$OMPLIB" ] && cp "$OMPLIB" pkg/lib/ || true
+
+              STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name "llvm-strip" -type f 2>/dev/null | head -1)
+              [ -z "$STRIP" ] && STRIP=$(command -v strip || true)
+              [ -n "$STRIP" ] && { "$STRIP" --strip-unneeded pkg/bin/crispasr 2>/dev/null || true; }
+
+              echo "htp 符号命中: $(strings pkg/bin/crispasr 2>/dev/null | grep -ciE "htp_iface|ggml-hex|htp-drv")"
+              echo "skel 数量: $(ls pkg/lib/libggml-htp-v*.so 2>/dev/null | wc -l)"
+              ls -lh pkg/bin pkg/lib
+
+              {
+                printf "crispasr commit: %s (latest upstream + rebased task patches)\n" "$CRISPASR_SHA"
+                printf "ggml commit:     %s\n" "$GGML_SHA"
+                printf "GGML_HEXAGON:    ON\n"
+                printf "patches (patches/up05/, rebased for latest upstream):\n"
+                printf "  1: hexagon dcache line64 (platform prerequisite)\n"
+                printf "  2: moss-diarize all (conv2d-direct, GQA_NATIVE, enc bench, enc K/V F16, graph reuse + rebind fix)\n"
+                printf "  3: kv-read-nocont (CRISPASR_KV_READ_NOCONT; thread-safe DFT twiddle)\n"
+                printf "  4: whisper HTP KV cache CPY same-shape 2-D views\n"
+                printf "  5: HTP ADD fallback narrow (default b0: only F32 dim0-broadcast ADD -> CPU; GGML_HEXAGON_ADD_FALLBACK=b0|b1|all|f16|off|diag)\n"
+                printf "  6: qwen3 step-graph cache (CRISPASR_QWEN3_STEP_GRAPH=1, bucket CRISPASR_QWEN3_STEP_BUCKET=128)\n"
+                printf "  7: ggml-cpu flash-attn masked decode no split-kv\n"
+                printf "  8: crisp_audio conv2d-direct (CRISP_AUDIO_CONV_DIRECT=1)\n"
+                printf "  9: qwen3_asr conv2d-direct fallback (CRISPASR_QWEN3_ASR_CONV_DIRECT=1)\n"
+                printf " 10: HTP MUL_MAT_ADD bias fusion guard (reject src2 broadcast along ne0, e.g. [1,N])\n"
+                printf " 11: ADD fallback default-off (still GGML_HEXAGON_ADD_FALLBACK=b0|b1|all|f16|off|diag)\n"
+                printf "\nports for latest upstream:\n"
+                printf "  - graph reuse owns ctx0 in its slot (upstream ctx0_owner RAII removed)\n"
+                printf "  - DFT twiddle cache is thread_local (upstream mel is multi-threaded)\n"
+                printf "\nmoss graph reuse / env knobs same as previous packages:\n"
+                printf "  CRISPASR_MOSS_GRAPH_REUSE=0 disables graph reuse\n"
+                printf "  CRISPASR_MOSS_ENC_KV_F16=1 CRISPASR_KV_READ_NOCONT=1 opt-ins\n"
+                printf "whisper HTP abort fix active by default.\n"
+                printf "HTP ADD fallback default: off (fusion fix makes it unnecessary); set b0 to restore old narrow fallback.\n"
+                printf "  GGML_HEXAGON_ADD_FALLBACK=b0|b1 selects narrow class; all = previous behaviour (correct, moss ~48s).\n"
+                printf "  GGML_HEXAGON_ADD_FALLBACK=f16 = only non-F32 ADD falls back.\n"
+                printf "  GGML_HEXAGON_ADD_FALLBACK=off (default) HTP handles dim0 broadcast ADD standalone (verified by selftest).\n"
+                printf "  GGML_HEXAGON_ADD_FALLBACK=diag = all behaviour + prints each rejected ADD shape to stderr.\n"
+                printf "\nqwen3 fast knobs (both default off, same as qwen3-fast/crispconv package):\n"
+                printf "  CRISP_AUDIO_CONV_DIRECT=1      audio conv -> GGML_OP_CONV_2D (non-bitwise vs IM2COL)\n"
+                printf "  CRISPASR_QWEN3_STEP_GRAPH=1    T=1 decode graph bucket cache\n"
+              } > pkg/BUILD_INFO.txt
+            '
+
+      - name: Dump build diagnostics on failure
+        if: failure() && inputs.dump_on_fail == '1'
+        run: |
+          find build-android -maxdepth 2 -name "*.log" -exec sh -c 'echo "--- $1 ---"; tail -40 "$1"' _ {} \; 2>/dev/null | head -150 || true
+          tail -60 build-android/CMakeFiles/CMakeError.log 2>/dev/null || true
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          tar -czf "$PACKAGE_FILE" -C pkg .
+          ls -lh "$PACKAGE_FILE"
+          sha256sum "$PACKAGE_FILE" | tee "$PACKAGE_FILE.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-android-hexagon-latest-addfusionfix
+          path: |
+            ${{ env.PACKAGE_FILE }}
+            ${{ env.PACKAGE_FILE }}.sha256
+          if-no-files-found: error
+
+      - name: Publish rolling release
+        # 包已经在前两步打好并上传 artifact；release 这步撞 GitHub API 500
+        # 不应该把整次构建标红。
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          printf '%s\n' \
+            "CrispASR for Android arm64 with ggml-hexagon: latest upstream + all rebased task patches + HTP MUL_MAT_ADD bias fusion fix (ADD fallback default off) + qwen3 fast (conv-direct/step-graph)." \
+            "" \
+            "crispasr @ $CRISPASR_SHA, ggml @ $GGML_SHA" \
+            "Patches (patches/up05/): dcache line64; moss-diarize all; kv-read-nocont; whisper HTP KV CPY 2-D view fix; HTP ADD fallback narrow (default now off, GGML_HEXAGON_ADD_FALLBACK=b0|b1|all|f16|off|diag); qwen3 step-graph cache; ggml-cpu flash-attn masked decode no split-kv; crisp_audio + qwen3_asr conv2d-direct; MUL_MAT_ADD bias-shape fusion guard (reject [1,N] bias broadcast); ADD fallback default-off delta." \
+            "Port notes: removed upstream ctx0_owner RAII inside cached graph builders; DFT twiddle cache is thread_local for upstream parallel mel." \
+            "run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$notes"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "CrispASR Android + Hexagon (latest upstream + patches + MUL_MAT_ADD bias fusion fix + qwen3 fast)" --notes-file "$notes" --prerelease
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "CrispASR Android + Hexagon (latest upstream + patches + MUL_MAT_ADD bias fusion fix + qwen3 fast)" --notes-file "$notes" --prerelease
+          fi
+          gh release upload "$RELEASE_TAG" "$PACKAGE_FILE" "$PACKAGE_FILE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
