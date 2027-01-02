@@ -1,0 +1,25 @@
+diff --git a/src/core/attention.h b/src/core/attention.h
+index a2e0437..e0e2293 100644
+--- a/src/core/attention.h
++++ b/src/core/attention.h
+@@ -1004,8 +1004,18 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
+         const bool need_dequant_k = ggml_is_quantized(kv_k->type) || (want_f32_read && kv_k->type != GGML_TYPE_F32);
+         const bool need_dequant_v = ggml_is_quantized(kv_v->type) || (want_f32_read && kv_v->type != GGML_TYPE_F32);
+         // view_kv: see KvSelfAttnParams::eager_view_kv and fa_view_kv (no repeat, no dequant, no debug dump).
+-        const bool view_kv = (p.eager_f32_attn ? p.eager_view_kv : p.fa_view_kv) && !need_dequant_k &&
+-                             !need_dequant_v && !gqa_manual_repeat && !std::getenv("CRISPASR_CORE_ATTN_EAGER_F32") &&
++        // CRISPASR_KV_READ_NOCONT=1 (legacy A/B knob from the moss-diarize HTP
++        // patches): on the flash path, feed the strided per-layer cache view
++        // straight to flash_attn_ext even on backends where view_kv is off by
++        // default; identical to fa_view_kv for non-eager attention.
++        static const bool s_kv_read_nocont = []() {
++            const char* s = std::getenv("CRISPASR_KV_READ_NOCONT");
++            return s && *s && std::strcmp(s, "0") != 0;
++        }();
++        const bool view_kv = ((p.eager_f32_attn ? p.eager_view_kv : p.fa_view_kv) ||
++                              (s_kv_read_nocont && !p.eager_f32_attn)) &&
++                             !need_dequant_k && !need_dequant_v && !gqa_manual_repeat &&
++                             !std::getenv("CRISPASR_CORE_ATTN_EAGER_F32") &&
+                              !std::getenv("CRISPASR_CORE_ATTN_DUMP_FA_LAYER");
+         ggml_tensor* Kfull = need_dequant_k ? ggml_cast(ctx0, k_layer_view, GGML_TYPE_F32)
+                              : view_kv      ? k_layer_view

@@ -1,0 +1,798 @@
+diff --git a/src/moss_transcribe_diarize.cpp b/src/moss_transcribe_diarize.cpp
+index 0a7965f..733187d 100644
+--- a/src/moss_transcribe_diarize.cpp
++++ b/src/moss_transcribe_diarize.cpp
+@@ -240,8 +240,183 @@ struct moss_diarize_context {
+     std::string ask_override; // custom system instruction (set_ask)
+     std::string language;     // language hint
+     bool enc_use_flash = true;
++    // Cast K/V to F16 before ggml_flash_attn_ext. See the encoder graph below.
++    bool enc_kv_f16 = false;
++
++    // Graph reuse (CRISPASR_MOSS_GRAPH_REUSE, default on; =0 restores the old
++    // build-every-call path). Each cached graph lives in its own metadata arena
++    // so that building another graph cannot clobber its tensor descriptors.
++    bool graph_reuse = true;
++    struct graph_slot {
++        std::vector<uint8_t> meta;
++        ggml_context* ctx0 = nullptr;
++        ggml_cgraph* gf = nullptr;
++        int kind = 0;   // 1 encoder, 2 llm prefill, 3 llm decode, 4 adaptor
++        int key_a = 0;
++        int key_b = 0;
++        bool patch_kv_write = false;
++        std::vector<ggml_tensor*> kv_write_views; // CPY dst views with baked offset
++        std::vector<size_t> kv_write_base;
++        uint64_t stamp = 0;
++    };
++    std::vector<graph_slot*> graph_cache;
++    // Graph slot whose tensors last received scheduler data/buffer pointers
++    // (nullptr = a non-cached temporary graph was allocated last). Cached
++    // graphs must be re-bound when this changes, see moss_diarize_sched_alloc.
++    graph_slot* active_slot = nullptr;
++    uint64_t graph_stamp = 0;
++};
++
++struct moss_built_graph {
++    ggml_context* ctx0 = nullptr;
++    ggml_cgraph* gf = nullptr;
+ };
+ 
++// ===========================================================================
++// Graph cache helpers
++// ===========================================================================
++//
++// Every graph in this backend used to be rebuilt (and the whole ggml tensor
++// descriptor set reconstructed in ctx->compute_meta) on every call, i.e. once
++// per decoded token for the LLM. The cached path keeps the built ggml_cgraph
++// alive in its own arena and only re-binds inputs + re-splits the scheduler.
++// Topology and numerics are unchanged; only the build cost disappears.
++//
++// Building a second graph into ctx->compute_meta would overwrite the first
++// graph's tensor descriptors, so each cached slot owns a private arena sized
++// from a probe build (ggml_used_mem) — a few MB instead of the full 16k-tensor
++// compute_meta.
++
++static void moss_diarize_graph_cache_clear(moss_diarize_context* ctx, int kind) {
++    if (!ctx)
++        return;
++    std::vector<moss_diarize_context::graph_slot*> keep;
++    for (auto* s : ctx->graph_cache) {
++        if (kind == 0 || s->kind == kind) {
++            if (ctx->active_slot == s)
++                ctx->active_slot = nullptr;
++            if (s->ctx0)
++                ggml_free(s->ctx0);
++            delete s;
++        } else {
++            keep.push_back(s);
++        }
++    }
++    ctx->graph_cache.swap(keep);
++}
++
++static const int MOSS_GRAPH_CACHE_MAX = 16;
++
++template <typename BuildFn>
++static moss_diarize_context::graph_slot* moss_diarize_graph_get(moss_diarize_context* ctx, int kind, int key_a,
++                                                                int key_b, BuildFn&& build) {
++    for (auto* s : ctx->graph_cache) {
++        if (s->kind == kind && s->key_a == key_a && s->key_b == key_b) {
++            s->stamp = ++ctx->graph_stamp;
++            return s;
++        }
++    }
++    // Probe build in the shared meta buffer to learn how much arena the graph
++    // actually needs, then rebuild into a private arena that outlives it.
++    moss_built_graph probe = build(ctx->compute_meta.data(), ctx->compute_meta.size());
++    if (!probe.gf || !probe.ctx0) {
++        return nullptr;
++    }
++    size_t need = ggml_used_mem(probe.ctx0) + 64 * 1024;
++    ggml_free(probe.ctx0);
++
++    auto* slot = new moss_diarize_context::graph_slot();
++    slot->meta.assign(need, 0);
++    moss_built_graph built = build(slot->meta.data(), slot->meta.size());
++    if (!built.gf || !built.ctx0) {
++        delete slot;
++        return nullptr;
++    }
++    slot->ctx0 = built.ctx0;
++    slot->gf = built.gf;
++    if (moss_diarize_bench_enabled()) {
++        std::fprintf(stderr, "  moss_diarize_bench: graph_cache slot kind=%d keys=(%d,%d) arena=%.1f KB\n", kind,
++                     key_a, key_b, (double)slot->meta.size() / 1024.0);
++    }
++    slot->kind = kind;
++    slot->key_a = key_a;
++    slot->key_b = key_b;
++    slot->stamp = ++ctx->graph_stamp;
++
++    if (kind == 3) {
++        // Decode graphs are built with fixed_kv_len = bucket and n_past = 0:
++        // the K/V cache write views (ggml_cpy dst at offset layer_base +
++        // n_past * kv_nb1) are patched to the current n_past before each run,
++        // so one graph serves every step inside the bucket.
++        const int n_nodes = ggml_graph_n_nodes(slot->gf);
++        for (int i = 0; i < n_nodes; i++) {
++            ggml_tensor* node = ggml_graph_node(slot->gf, i);
++            // In this ggml version the node tensor IS the op result, so for a
++            // ggml_cpy into a KV cache view the node is that view.
++            if (!node || node->op != GGML_OP_CPY || !node->view_src)
++                continue;
++            if (node->view_src == ctx->kv_k || node->view_src == ctx->kv_v) {
++                slot->kv_write_views.push_back(node);
++                slot->kv_write_base.push_back(node->view_offs);
++            }
++        }
++        slot->patch_kv_write = !slot->kv_write_views.empty();
++    }
++
++    if ((int)ctx->graph_cache.size() >= MOSS_GRAPH_CACHE_MAX) {
++        // Evict the least recently used slot that is not the one just built.
++        size_t victim = 0;
++        for (size_t i = 0; i < ctx->graph_cache.size(); i++)
++            if (ctx->graph_cache[i]->stamp < ctx->graph_cache[victim]->stamp)
++                victim = i;
++        auto* old = ctx->graph_cache[victim];
++        ctx->graph_cache.erase(ctx->graph_cache.begin() + victim);
++        if (ctx->active_slot == old)
++            ctx->active_slot = nullptr;
++        if (old->ctx0)
++            ggml_free(old->ctx0);
++        delete old;
++    }
++    ctx->graph_cache.push_back(slot);
++    return slot;
++}
++
++// Allocate a graph for execution through ctx->sched. `slot` is the cached graph
++// slot backing `gf`, or nullptr for a freshly built graph in compute_meta.
++//
++// ggml_gallocr treats any tensor with data != NULL as externally allocated
++// (ggml_gallocr_allocate_node / ggml_gallocr_reserve_n_impl skip it and mark
++// its node_alloc invalid). A cached graph's tensors keep the data/buffer
++// pointers assigned by the scheduler on a previous run; once other graphs ran
++// in between (encoder -> adaptor -> prefill -> decode), or the galloc vbuffer
++// was freed and reallocated for a larger graph, those pointers are stale or
++// point into a layout computed for another graph. On reuse galloc then skipped
++// the whole cached graph and left the stale pointers, which segfaulted on HTP
++// (and on CPU, e.g. adaptor T_enc 1252 -> 1296 -> 1372 -> 1252). Clear the
++// pointers and force a fresh reserve whenever the active graph changes; the
++// same graph running repeatedly (decode steps) keeps its allocation and pays
++// nothing extra.
++static bool moss_diarize_sched_alloc(moss_diarize_context* ctx, moss_diarize_context::graph_slot* slot,
++                                     ggml_cgraph* gf) {
++    if (slot != ctx->active_slot) {
++        if (slot) {
++            for (ggml_tensor* t = ggml_get_first_tensor(slot->ctx0); t != nullptr;
++                 t = ggml_get_next_tensor(slot->ctx0, t)) {
++                t->data = nullptr;
++                t->buffer = nullptr;
++            }
++            ggml_backend_sched_reset(ctx->sched);
++            if (!ggml_backend_sched_reserve(ctx->sched, gf))
++                return false;
++        }
++        ctx->active_slot = slot;
++    }
++    ggml_backend_sched_reset(ctx->sched);
++    return ggml_backend_sched_alloc_graph(ctx->sched, gf);
++}
++
++
++
+ // ===========================================================================
+ // Helpers
+ // ===========================================================================
+@@ -423,12 +598,42 @@ static bool moss_diarize_load_model(moss_diarize_model& model, moss_diarize_voca
+ // ===========================================================================
+ 
+ static void moss_diarize_dft(const float* in, int N, float* out) {
++    // n_fft is 400, which is not a power of two, so moss_diarize_fft() recurses
++    // 400 -> 200 -> 100 -> 50 and then falls through to this O(N^2) DFT with
++    // N == 25 for each of the 16 leaves. The original inner loop evaluated
++    // std::cos/std::sin per (k, n) pair, i.e. 16 * 625 * 2 = 20000 transcendental
++    // calls per mel frame, or ~65M for a 30 s chunk.
++    //
++    // The angles only depend on (k, n, N), so they are tabulated once. The
++    // angle expression and the multiply-accumulate order are kept exactly as
++    // before, so every output value is bit-identical to the un-tabulated
++    // version -- this is purely a removal of redundant trig, not a numerical
++    // change.
++    //
++    // thread_local: newer upstream versions compute mel frames in parallel
++    // (core/mel.cpp parallel_for), so a plain static cache would race on
++    // resize between worker threads. Per-thread tables are race-free and
++    // give the same bit-identical values.
++    thread_local int cached_N = -1;
++    thread_local std::vector<float> twiddle; // interleaved cos, sin; 2 * N * N
++    if (cached_N != N) {
++        twiddle.resize((size_t)2 * N * N);
++        for (int k = 0; k < N; k++) {
++            for (int n = 0; n < N; n++) {
++                float ang = -2.0f * (float)M_PI * (float)k * (float)n / (float)N;
++                twiddle[2 * ((size_t)k * N + n)] = std::cos(ang);
++                twiddle[2 * ((size_t)k * N + n) + 1] = std::sin(ang);
++            }
++        }
++        cached_N = N;
++    }
++
+     for (int k = 0; k < N; k++) {
+         float re = 0.0f, im = 0.0f;
++        const float* row = twiddle.data() + 2 * (size_t)k * N;
+         for (int n = 0; n < N; n++) {
+-            float ang = -2.0f * (float)M_PI * (float)k * (float)n / (float)N;
+-            re += in[n] * std::cos(ang);
+-            im += in[n] * std::sin(ang);
++            re += in[n] * row[2 * n];
++            im += in[n] * row[2 * n + 1];
+         }
+         out[2 * k] = re;
+         out[2 * k + 1] = im;
+@@ -532,7 +737,8 @@ extern "C" float* moss_diarize_compute_mel(struct moss_diarize_context* ctx, con
+ // conv1: k=3, s=1, p=1 → same length
+ // conv2: k=3, s=2, p=1 → floor((L-1)/2) + 1
+ 
+-static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx, int T_mel) {
++static moss_built_graph moss_diarize_build_encoder_graph(moss_diarize_context* ctx, int T_mel, uint8_t* arena,
++                                                         size_t arena_size) {
+     const auto& hp = ctx->model.hparams;
+     const auto& enc = ctx->model.enc;
+     const int d = (int)hp.enc_d_model;
+@@ -543,9 +749,8 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx,
+     // T after conv2 stride-2: floor((T_mel - 1)/2) + 1
+     const int T_enc = (T_mel - 1) / 2 + 1;
+ 
+-    struct ggml_init_params gparams = {ctx->compute_meta.size(), ctx->compute_meta.data(), true};
++    struct ggml_init_params gparams = {arena_size, arena, true};
+     ggml_context* ctx0 = ggml_init(gparams);
+-    const ggml_context_ptr ctx0_owner(ctx0);
+     ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
+ 
+     // mel input: (T_mel, n_mels) — ggml ne[0]=T fastest, ne[1]=n_mels
+@@ -570,8 +775,59 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx,
+         ggml_build_forward_expand(gf, mel_snap);
+     }
+ 
++    // --- conv lowering ------------------------------------------------------
++    // ggml_conv_1d() lowers to IM2COL + MUL_MAT: it materialises an
++    // [N, OL, IC*K] intermediate in DDR and then runs a separate MUL_MAT over
++    // it. Here conv1 is IC=80, K=3 -> 240 wide; conv2 is IC=1024, K=3 -> 3072.
++    //
++    // ggml_conv_2d_direct() emits GGML_OP_CONV_2D instead, which the Hexagon
++    // backend runs as an implicit GEMM over sliding windows (htp-kparams.cpp
++    // htp_kparams_conv2d_win / _tiled) with no im2col intermediate at all.
++    //
++    // A 1-D conv is a 2-D conv with KH == IH == 1, so both convs can be
++    // expressed as CONV_2D by reshaping kernel [K, IC, OC] -> [K, 1, IC, OC]
++    // and input [IL, IC, N] -> [IL, 1, IC, N]. The output [OL, 1, OC, N] is
++    // reshaped back to [OL, OC, N], which is the exact layout ggml_conv_1d()
++    // returns, so every downstream node (bias add, gelu, reshape, transpose)
++    // is untouched. The reshapes are views: no extra compute nodes.
++    //
++    // Numerics are NOT bit-identical: the CONV_2D HMX kernels accumulate in
++    // fp16 tiles, while IM2COL+MUL_MAT stays F32.
++    //
++    // Env gate (default OFF = unchanged IM2COL+MUL_MAT):
++    //   unset / "0"  IM2COL + MUL_MAT
++    //   "1"          CONV_2D for both convs
++    //   "2"          CONV_2D for conv2 only
++    //   "3"          CONV_2D for conv1 only
++    const int conv_direct_mode = []() {
++        const char* e = std::getenv("CRISPASR_MOSS_CONV_DIRECT");
++        if (!e || !*e) {
++            return 0;
++        }
++        const int v = std::atoi(e);
++        return (v >= 0 && v <= 3) ? v : 0;
++    }();
++
++    auto conv1d = [&](ggml_tensor* w, ggml_tensor* in, int s, int p, int d, int which) {
++        const bool direct = (conv_direct_mode == 1) ||
++                            (conv_direct_mode == 2 && which == 2) ||
++                            (conv_direct_mode == 3 && which == 1);
++        if (!direct) {
++            return ggml_conv_1d(ctx0, w, in, s, p, d);
++        }
++        // The HTP conv2d solver only accepts F16 or F32 kernels; cast anything
++        // else (e.g. BF16) so the op stays claimable.
++        ggml_tensor* wk = (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16)
++                              ? w
++                              : ggml_cast(ctx0, w, GGML_TYPE_F32);
++        ggml_tensor* w4 = ggml_reshape_4d(ctx0, wk, wk->ne[0], 1, wk->ne[1], wk->ne[2]);
++        ggml_tensor* x4 = ggml_reshape_4d(ctx0, in, in->ne[0], 1, in->ne[1], in->ne[2]);
++        ggml_tensor* y4 = ggml_conv_2d_direct(ctx0, w4, x4, s, 1, p, 0, d, 1);
++        return ggml_reshape_3d(ctx0, y4, y4->ne[0], y4->ne[2], y4->ne[3]);
++    };
++
+     // conv1: k=3, s=1, p=1 → same length
+-    ggml_tensor* x = ggml_conv_1d(ctx0, enc.conv1_w, mel_in, 1, 1, 1);
++    ggml_tensor* x = conv1d(enc.conv1_w, mel_in, 1, 1, 1, 1);
+ 
+     if (dump_conv) {
+         ggml_tensor* snap = ggml_cont(ctx0, x);
+@@ -591,7 +847,7 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx,
+     }
+ 
+     // conv2: k=3, s=2, p=1 → T_enc = T_mel/2
+-    x = ggml_conv_1d(ctx0, enc.conv2_w, x, 2, 1, 1);
++    x = conv1d(enc.conv2_w, x, 2, 1, 1, 2);
+     x = ggml_add(ctx0, x, bias_1d(enc.conv2_b));
+     x = ggml_gelu_erf(ctx0, x);
+ 
+@@ -638,7 +894,48 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx,
+         ggml_tensor* attn;
+         if (ctx->enc_use_flash) {
+             // Global bidirectional attention — no mask needed (nullptr = full attention)
+-            attn = ggml_flash_attn_ext(ctx0, Q, K, V, nullptr, attn_scale, 0.0f, 0.0f);
++            //
++            // K/V dtype. K and V come straight out of ggml_mul_mat, so they are
++            // F32. ggml-hexagon's flash-attn solver rejects the op outright in
++            // that case (htp_kparams_solve_flash_attn, htp-kparams.cpp):
++            //
++            //     if ((q->type != GGML_TYPE_F16 && q->type != GGML_TYPE_F32) ||
++            //         (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) ||
++            //         (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0)) {
++            //         return false;
++            //     }
++            //
++            // Q is allowed to stay F32, K/V are not. So on device all 24 encoder
++            // layers fell back to CPU: the scheduler split the encoder graph at
++            // every attention, producing 25 HTP batches, 124 synchronizes and
++            // 433.6 MB of get-tensor + 146.5 MB of set-tensor traffic per 30 s
++            // chunk (Q/K/V and the attention output are 6.14 MB each), plus
++            // 221 GFLOP of attention on the CPU. That, not HTP kernel time, is
++            // what made enc_compute ~24 s while the HTP op profile only
++            // accounted for ~7 s.
++            //
++            // Casting K/V to F16 satisfies the solver. Everything else already
++            // held: n_hmx == 1, DK == DV == 64 (both % 8 == 0), M == 1500 > 1,
++            // no mask, no sinks; hmx_fa_find_chunk_size picks Br=512 Bc=448
++            // needing 4.24 MB of the 8 MB VTCM. Q stays F32, so only K/V lose
++            // precision — the same trade the LLM path already makes, since its
++            // KV cache is F16.
++            //
++            // The CPU fallback is unaffected: ggml_compute_forward_flash_attn_ext_f16
++            // reads K/V through ggml_get_type_traits_cpu(k->type)->vec_dot_type
++            // and ggml_get_type_traits(v->type)->to_float, so mixed Q=F32 /
++            // K=V=F16 is supported there too. Correctness never depends on HTP
++            // claiming the op.
++            //
++            // Default off because it is a precision change and the transcript
++            // md5 is expected to differ; CRISPASR_MOSS_ENC_KV_F16=1 opts in.
++            ggml_tensor* K_fa = K;
++            ggml_tensor* V_fa = V;
++            if (ctx->enc_kv_f16) {
++                K_fa = ggml_cast(ctx0, K, GGML_TYPE_F16);
++                V_fa = ggml_cast(ctx0, V, GGML_TYPE_F16);
++            }
++            attn = ggml_flash_attn_ext(ctx0, Q, K_fa, V_fa, nullptr, attn_scale, 0.0f, 0.0f);
+             attn = ggml_reshape_2d(ctx0, attn, d, T_enc);
+         } else {
+             ggml_tensor* scores = ggml_mul_mat(ctx0, K, Q);
+@@ -673,7 +970,7 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx,
+     ggml_set_name(x, "encoder_output");
+     ggml_set_output(x);
+     ggml_build_forward_expand(gf, x);
+-    return gf;
++    return {ctx0, gf};
+ }
+ 
+ // Run encoder on a single 30s-padded mel chunk. Internal helper.
+@@ -682,22 +979,53 @@ static float* moss_diarize_run_encoder_chunk(moss_diarize_context* ctx, const fl
+     const int d = (int)ctx->model.hparams.enc_d_model;
+     const int T_enc = (T_mel - 1) / 2 + 1;
+ 
+-    ggml_cgraph* gf = moss_diarize_build_encoder_graph(ctx, T_mel);
+-    ggml_backend_sched_reset(ctx->sched);
+-    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
+-        fprintf(stderr, "moss_diarize: encoder alloc failed\n");
+-        return nullptr;
++    // The outer "encoder" bench stage covers mel + graph build + HTP compute +
++    // host<->device copies. On device it measured 22-36 s while the HTP
++    // single-op profile for the whole run only added up to ~13.8 s, so a large
++    // share is not HTP math. These sub-stages split it (only printed when
++    // CRISPASR_MOSS_DIARIZE_BENCH=1; no effect on the computation itself).
++    ggml_cgraph* gf = nullptr;
++    moss_diarize_context::graph_slot* slot = nullptr;
++    {
++        moss_diarize_bench_stage _b("enc_graph");
++        if (ctx->graph_reuse) {
++            slot = moss_diarize_graph_get(
++                ctx, /*kind=*/1, T_mel, 0, [ctx, T_mel](uint8_t* arena, size_t size) {
++                    return moss_diarize_build_encoder_graph(ctx, T_mel, arena, size);
++                });
++            if (!slot) {
++                fprintf(stderr, "moss_diarize: encoder graph cache failed\n");
++                return nullptr;
++            }
++            gf = slot->gf;
++        } else {
++            moss_built_graph bg = moss_diarize_build_encoder_graph(ctx, T_mel, ctx->compute_meta.data(),
++                                                                   ctx->compute_meta.size());
++            if (!bg.gf)
++                return nullptr;
++            gf = bg.gf;
++        }
++        if (!moss_diarize_sched_alloc(ctx, slot, gf)) {
++            fprintf(stderr, "moss_diarize: encoder alloc failed\n");
++            return nullptr;
++        }
+     }
+ 
+     // MelsTime layout mel[f*T+t] IS ggml ne=(T, IC) order: IC groups at stride T,
+     // T values contiguous within each IC — the correct Conv1d input layout.
+     // No transposition needed.
+     ggml_tensor* mel_in = ggml_graph_get_tensor(gf, "mel_input");
+-    ggml_backend_tensor_set(mel_in, mel_melstime, 0, (size_t)n_mels * T_mel * sizeof(float));
++    {
++        moss_diarize_bench_stage _b("enc_io_set");
++        ggml_backend_tensor_set(mel_in, mel_melstime, 0, (size_t)n_mels * T_mel * sizeof(float));
++    }
+ 
+-    if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
+-        fprintf(stderr, "moss_diarize: encoder compute failed\n");
+-        return nullptr;
++    {
++        moss_diarize_bench_stage _b("enc_compute");
++        if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
++            fprintf(stderr, "moss_diarize: encoder compute failed\n");
++            return nullptr;
++        }
+     }
+     if (ctx->trace && ctx->trace->conv.empty()) {
+         // The reference captures the padded first chunk before trimming.
+@@ -714,7 +1042,10 @@ static float* moss_diarize_run_encoder_chunk(moss_diarize_context* ctx, const fl
+     }
+     ggml_tensor* eo = ggml_graph_get_tensor(gf, "encoder_output");
+     float* result = (float*)malloc((size_t)d * T_enc * sizeof(float));
+-    ggml_backend_tensor_get(eo, result, 0, (size_t)d * T_enc * sizeof(float));
++    {
++        moss_diarize_bench_stage _b("enc_io_get");
++        ggml_backend_tensor_get(eo, result, 0, (size_t)d * T_enc * sizeof(float));
++    }
+ 
+     // CRISPASR_MOSS_DIARIZE_DUMP_CONV=1: dump per-stage conv intermediates to stderr
+     {
+@@ -795,7 +1126,11 @@ extern "C" float* moss_diarize_run_encoder(struct moss_diarize_context* ctx, con
+ 
+         // Compute mel for this 30s chunk
+         int mel_n = 0, mel_T = 0;
+-        float* mel = moss_diarize_compute_mel(ctx, chunk_pcm.data(), chunk_samples, &mel_n, &mel_T);
++        float* mel = nullptr;
++        {
++            moss_diarize_bench_stage _b("mel");
++            mel = moss_diarize_compute_mel(ctx, chunk_pcm.data(), chunk_samples, &mel_n, &mel_T);
++        }
+         if (!mel)
+             return nullptr;
+ 
+@@ -845,6 +1180,32 @@ extern "C" float* moss_diarize_run_encoder(struct moss_diarize_context* ctx, con
+ // VQAdaptor: 4x temporal merge → Linear+SiLU+Linear+LayerNorm
+ // ===========================================================================
+ 
++static moss_built_graph moss_diarize_build_adaptor_graph(moss_diarize_context* ctx, int in_dim, int T_merged,
++                                                          uint8_t* arena, size_t arena_size) {
++    struct ggml_init_params gparams = {arena_size, arena, true};
++    ggml_context* ctx0 = ggml_init(gparams);
++    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 4096, false);
++
++    ggml_tensor* x = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, in_dim, T_merged);
++    ggml_set_name(x, "adaptor_input");
++    ggml_set_input(x);
++
++    // fc1: Linear(4096, 1024)
++    x = ggml_add(ctx0, ggml_mul_mat(ctx0, ctx->model.adaptor.fc1_w, x), ctx->model.adaptor.fc1_b);
++    // SiLU
++    x = ggml_silu(ctx0, x);
++    // fc2: Linear(1024, 1024)
++    x = ggml_add(ctx0, ggml_mul_mat(ctx0, ctx->model.adaptor.fc2_w, x), ctx->model.adaptor.fc2_b);
++    // LayerNorm
++    x = ggml_norm(ctx0, x, 1e-5f);
++    x = ggml_add(ctx0, ggml_mul(ctx0, x, ctx->model.adaptor.norm_w), ctx->model.adaptor.norm_b);
++
++    ggml_set_name(x, "adaptor_output");
++    ggml_set_output(x);
++    ggml_build_forward_expand(gf, x);
++    return {ctx0, gf};
++}
++
+ extern "C" float* moss_diarize_run_adaptor(struct moss_diarize_context* ctx, const float* encoder_out, int T_enc,
+                                            int d_enc, int* out_T, int* out_d) {
+     if (!ctx || !encoder_out)
+@@ -872,32 +1233,28 @@ extern "C" float* moss_diarize_run_adaptor(struct moss_diarize_context* ctx, con
+         }
+     }
+ 
+-    // 2. Build adaptor graph: Linear(4096→1024) + SiLU + Linear(1024→1024) + LayerNorm
+-    struct ggml_init_params gparams = {ctx->compute_meta.size(), ctx->compute_meta.data(), true};
+-    ggml_context* ctx0 = ggml_init(gparams);
+-    const ggml_context_ptr ctx0_owner(ctx0);
+-    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 4096, false);
+-
+-    ggml_tensor* x = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, in_dim, T_merged);
+-    ggml_set_name(x, "adaptor_input");
+-    ggml_set_input(x);
+-
+-    // fc1: Linear(4096, 1024)
+-    x = ggml_add(ctx0, ggml_mul_mat(ctx0, ctx->model.adaptor.fc1_w, x), ctx->model.adaptor.fc1_b);
+-    // SiLU
+-    x = ggml_silu(ctx0, x);
+-    // fc2: Linear(1024, 1024)
+-    x = ggml_add(ctx0, ggml_mul_mat(ctx0, ctx->model.adaptor.fc2_w, x), ctx->model.adaptor.fc2_b);
+-    // LayerNorm
+-    x = ggml_norm(ctx0, x, 1e-5f);
+-    x = ggml_add(ctx0, ggml_mul(ctx0, x, ctx->model.adaptor.norm_w), ctx->model.adaptor.norm_b);
+-
+-    ggml_set_name(x, "adaptor_output");
+-    ggml_set_output(x);
+-    ggml_build_forward_expand(gf, x);
++    // 2. Build (or reuse) adaptor graph: Linear(4096→1024) + SiLU + Linear(1024→1024) + LayerNorm
++    ggml_cgraph* gf = nullptr;
++    moss_diarize_context::graph_slot* slot = nullptr;
++    if (ctx->graph_reuse) {
++        slot = moss_diarize_graph_get(ctx, /*kind=*/4, T_merged, in_dim,
++                                      [ctx, in_dim, T_merged](uint8_t* arena, size_t size) {
++                                          return moss_diarize_build_adaptor_graph(ctx, in_dim, T_merged, arena, size);
++                                      });
++        if (!slot) {
++            fprintf(stderr, "moss_diarize: adaptor graph cache failed\n");
++            return nullptr;
++        }
++        gf = slot->gf;
++    } else {
++        moss_built_graph bg = moss_diarize_build_adaptor_graph(ctx, in_dim, T_merged, ctx->compute_meta.data(),
++                                                               ctx->compute_meta.size());
++        if (!bg.gf)
++            return nullptr;
++        gf = bg.gf;
++    }
+ 
+-    ggml_backend_sched_reset(ctx->sched);
+-    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
++    if (!moss_diarize_sched_alloc(ctx, slot, gf)) {
+         fprintf(stderr, "moss_diarize: adaptor alloc failed\n");
+         return nullptr;
+     }
+@@ -923,19 +1280,19 @@ extern "C" float* moss_diarize_run_adaptor(struct moss_diarize_context* ctx, con
+ // LLM graph with KV cache (Qwen3-0.6B)
+ // ===========================================================================
+ 
+-static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, int n_tokens, int n_past,
+-                                                    bool last_token_only) {
++static moss_built_graph moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, int n_tokens, int n_past,
++                                                         bool last_token_only, int fixed_kv_len, uint8_t* arena,
++                                                         size_t arena_size) {
+     const auto& hp = ctx->model.hparams;
+     const auto& llm = ctx->model.llm;
+     const int d = (int)hp.llm_dim;
+     const int n_heads = (int)hp.llm_n_heads;
+     const int n_kv_heads = (int)hp.llm_n_kv_heads;
+     const int head_dim = (int)hp.llm_head_dim;
+-    const int Lk = n_past + n_tokens;
++    const int Lk = fixed_kv_len > 0 ? fixed_kv_len : (n_past + n_tokens);
+ 
+-    struct ggml_init_params gparams = {ctx->compute_meta.size(), ctx->compute_meta.data(), true};
++    struct ggml_init_params gparams = {arena_size, arena, true};
+     ggml_context* ctx0 = ggml_init(gparams);
+-    const ggml_context_ptr ctx0_owner(ctx0);
+     ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
+ 
+     ggml_tensor* embeds_in = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, n_tokens);
+@@ -947,7 +1304,10 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
+     ggml_set_input(positions);
+ 
+     ggml_tensor* causal_mask = nullptr;
+-    if (n_tokens > 1) {
++    if (n_tokens > 1 || fixed_kv_len > 0) {
++        // fixed_kv_len > 0 (bucketed T=1 decode graph): the mask is always
++        // declared so the topology stays constant across decode steps; rows
++        // beyond n_past are masked to -inf at run time.
+         causal_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, Lk, n_tokens);
+         ggml_set_name(causal_mask, "causal_mask");
+         ggml_set_input(causal_mask);
+@@ -964,8 +1324,37 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
+     attn_p.rope_beta_slow = 1.0f;
+     attn_p.attn_scale = 1.0f / std::sqrt((float)head_dim);
+     attn_p.qk_norm_eps = hp.llm_rms_eps;
+-    attn_p.gqa_mode = core_attn::GQA_MANUAL_CONT;
+-    core_attn::use_view_kv(attn_p, core_attn::view_kv_enabled(ctx->backend));
++    // GQA mode. GQA_MANUAL_CONT (the previous value) expands the n_kv KV heads
++    // into n_q query heads with ggml_repeat_4d + ggml_cont over the WHOLE K/V
++    // history, once per layer per decoded token. On device that measured as
++    // 16352 REPEAT + 40954 CONT ops costing 6.4 s of the 13.8 s HTP budget
++    // (46%), and it grows as O(Lk) per token.
++    //
++    // GQA_NATIVE hands the n_kv-head K/V straight to ggml_flash_attn_ext, which
++    // does the head grouping internally (it takes the GQA factor G = n_q/n_kv).
++    // ggml-hexagon's flash-attn solver already handles that natively:
++    // htp_kparams_solve_flash_attn reads n_kv_heads from k->ne[2] and sets
++    // kparams->G. Here n_heads=16, n_kv_heads=8 so G=2 and 32 % G == 0, which
++    // keeps the HMX tile path eligible exactly as it was with G == 1. If the op
++    // is ever not claimed, CPU flash_attn_ext handles GQA too, so correctness
++    // does not depend on HTP.
++    //
++    // Default is GQA_NATIVE; CRISPASR_MOSS_GQA_MODE restores the old graph
++    // without a rebuild (manual_cont / manual_nocont / broadcast).
++    static const core_attn::GqaMode s_gqa_mode = []() {
++        const char* e = std::getenv("CRISPASR_MOSS_GQA_MODE");
++        if (e && *e) {
++            if (std::strcmp(e, "manual_cont") == 0)   return core_attn::GQA_MANUAL_CONT;
++            if (std::strcmp(e, "manual_nocont") == 0) return core_attn::GQA_MANUAL_NOCONT;
++            if (std::strcmp(e, "broadcast") == 0)     return core_attn::GQA_BROADCAST;
++        }
++        return core_attn::GQA_NATIVE;
++    }();
++
++    attn_p.gqa_mode = s_gqa_mode;
++    if (!std::getenv("CRISPASR_MOSS_GQA_MODE")) {
++        core_attn::use_view_kv(attn_p, core_attn::view_kv_enabled(ctx->backend));
++    }
+     attn_p.rope_type = GGML_ROPE_TYPE_NEOX;
+ 
+     ggml_tensor* cur = embeds_in;
+@@ -978,7 +1367,9 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
+ 
+         ggml_tensor* attn_out = core_attn::kv_self_attn(ctx0, gf, h, blk.attn_q_w, blk.attn_k_w, blk.attn_v_w,
+                                                         blk.attn_o_w, blk.q_norm_w, blk.k_norm_w, positions,
+-                                                        causal_mask, ctx->kv_k, ctx->kv_v, (int)il, n_past, attn_p);
++                                                        causal_mask, ctx->kv_k, ctx->kv_v, (int)il, n_past, attn_p,
++                                                        /*qkv_w*/ nullptr, /*fixed_kv_len*/ fixed_kv_len,
++                                                        /*kv_indices*/ nullptr);
+         cur = ggml_add(ctx0, residual, attn_out);
+ 
+         residual = cur;
+@@ -1001,7 +1392,7 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
+     ggml_set_name(cur, "logits");
+     ggml_set_output(cur);
+     ggml_build_forward_expand(gf, cur);
+-    return gf;
++    return {ctx0, gf};
+ }
+ 
+ // ===========================================================================
+@@ -1011,6 +1402,10 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
+ extern "C" bool moss_diarize_kv_init(struct moss_diarize_context* ctx, int max_ctx) {
+     if (!ctx)
+         return false;
++    // Cached LLM graphs reference the kv_k/kv_v tensors; a (re)allocated KV
++    // cache invalidates them.
++    moss_diarize_graph_cache_clear(ctx, 2);
++    moss_diarize_graph_cache_clear(ctx, 3);
+     const auto& hp = ctx->model.hparams;
+     const int n_layers = (int)hp.llm_layers;
+     const int n_kv = (int)hp.llm_n_kv_heads;
+@@ -1140,8 +1535,7 @@ extern "C" float* moss_diarize_embed_tokens(struct moss_diarize_context* ctx, co
+     ggml_set_output(emb);
+     ggml_build_forward_expand(gf, emb);
+ 
+-    ggml_backend_sched_reset(ctx->sched);
+-    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
++    if (!moss_diarize_sched_alloc(ctx, nullptr, gf)) {
+         ggml_free(ctx0);
+         return nullptr;
+     }
+@@ -1170,9 +1564,48 @@ extern "C" float* moss_diarize_run_llm_kv(struct moss_diarize_context* ctx, cons
+     const int vocab = (int)hp.llm_vocab_size;
+     const int Lk = n_past + n_tokens;
+ 
+-    ggml_cgraph* gf = moss_diarize_build_llm_kv_graph(ctx, n_tokens, n_past, /*last_token_only=*/true);
+-    ggml_backend_sched_reset(ctx->sched);
+-    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
++    ggml_cgraph* gf = nullptr;
++    moss_diarize_context::graph_slot* slot = nullptr;
++    if (ctx->graph_reuse && n_tokens == 1) {
++        // Bucketed T=1 decode graph: one graph per Lk bucket, reused for every
++        // token until the bucket boundary is crossed. The graph is built with
++        // n_past = 0 and fixed_kv_len = Lb; the KV write offsets are patched
++        // per step (see below).
++        // Lk bucket: round up to a multiple of 128 so that the padded
++        // attention length stays close to the real one (power-of-two buckets
++        // would waste up to ~2x FA work per step).
++        const int gran = 128;
++        int lb = ((n_past + 1 + gran - 1) / gran) * gran;
++        if (lb > ctx->kv_max_ctx)
++            lb = ctx->kv_max_ctx;
++        if (lb < n_past + 1)
++            lb = n_past + 1;
++        slot = moss_diarize_graph_get(ctx, /*kind=*/3, lb, 0,
++                                      [ctx, lb](uint8_t* arena, size_t size) {
++                                          return moss_diarize_build_llm_kv_graph(ctx, 1, 0, /*last_token_only=*/true,
++                                                                                 lb, arena, size);
++                                      });
++        if (!slot) {
++            fprintf(stderr, "moss_diarize: llm decode graph cache failed\n");
++            return nullptr;
++        }
++        gf = slot->gf;
++        if (slot->patch_kv_write) {
++            for (size_t i = 0; i < slot->kv_write_views.size(); i++) {
++                ggml_tensor* v = slot->kv_write_views[i];
++                size_t off = slot->kv_write_base[i] + (size_t)n_past * v->view_src->nb[1];
++                v->view_offs = off;
++                v->data = (char*)v->view_src->data + off;
++            }
++        }
++    } else {
++        moss_built_graph bg = moss_diarize_build_llm_kv_graph(ctx, n_tokens, n_past, /*last_token_only=*/true, 0,
++                                                              ctx->compute_meta.data(), ctx->compute_meta.size());
++        if (!bg.gf)
++            return nullptr;
++        gf = bg.gf;
++    }
++    if (!moss_diarize_sched_alloc(ctx, slot, gf)) {
+         fprintf(stderr, "moss_diarize: llm alloc failed\n");
+         return nullptr;
+     }
+@@ -1185,17 +1618,21 @@ extern "C" float* moss_diarize_run_llm_kv(struct moss_diarize_context* ctx, cons
+         positions[i] = n_past + i;
+     ggml_backend_tensor_set(pos_in, positions.data(), 0, (size_t)n_tokens * sizeof(int32_t));
+ 
+-    if (n_tokens > 1) {
++    {
+         ggml_tensor* mask_in = ggml_graph_get_tensor(gf, "causal_mask");
+-        std::vector<ggml_fp16_t> mask((size_t)Lk * n_tokens);
+-        const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
+-        const ggml_fp16_t neginf_h = ggml_fp32_to_fp16(-INFINITY);
+-        for (int q = 0; q < n_tokens; q++) {
+-            int abs_q = n_past + q;
+-            for (int k = 0; k < Lk; k++)
+-                mask[(size_t)q * Lk + k] = (k <= abs_q) ? zero_h : neginf_h;
++        if (mask_in) {
++            const int mask_lk = (int)mask_in->ne[0];
++            const int mask_t = (int)mask_in->ne[1];
++            std::vector<ggml_fp16_t> mask((size_t)mask_lk * mask_t);
++            const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
++            const ggml_fp16_t neginf_h = ggml_fp32_to_fp16(-INFINITY);
++            for (int q = 0; q < mask_t; q++) {
++                int abs_q = n_past + q;
++                for (int k = 0; k < mask_lk; k++)
++                    mask[(size_t)q * mask_lk + k] = (k <= abs_q) ? zero_h : neginf_h;
++            }
++            ggml_backend_tensor_set(mask_in, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+         }
+-        ggml_backend_tensor_set(mask_in, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+     }
+ 
+     if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
+@@ -1776,6 +2213,11 @@ extern "C" struct moss_diarize_context* moss_diarize_init_from_file(const char*
+     ctx->params = params;
+     ctx->n_threads = params.n_threads;
+     ctx->model_path = path_model;
++    {
++        const char* e = std::getenv("CRISPASR_MOSS_GRAPH_REUSE");
++        if (e && e[0] == '0')
++            ctx->graph_reuse = false;
++    }
+ 
+     ctx->backend =
+         params.use_gpu ? crispasr_init_gpu_backend(params.n_threads) : core_cpu_backend::init(params.n_threads);
+@@ -1807,6 +2249,17 @@ extern "C" struct moss_diarize_context* moss_diarize_init_from_file(const char*
+         }
+     }
+ 
++    // Encoder K/V dtype for flash attention. Off by default: casting K/V to F16
++    // is what lets ggml-hexagon claim the encoder's FLASH_ATTN_EXT at all (see
++    // moss_diarize_build_encoder_graph), but it is a precision change, so the
++    // transcript md5 is expected to move and the A/B has to be explicit.
++    //   CRISPASR_MOSS_ENC_KV_F16=1  cast K/V to F16 (HTP can claim the op)
++    //   unset / 0                  keep F32 (original behaviour, CPU fallback)
++    {
++        const char* e = std::getenv("CRISPASR_MOSS_ENC_KV_F16");
++        ctx->enc_kv_f16 = (e && e[0] == '1');
++    }
++
+     // Scheduler
+     ggml_backend_t backends[] = {ctx->backend, ctx->backend_cpu};
+     int n_backends = (ctx->backend != ctx->backend_cpu) ? 2 : 1;
+@@ -1835,6 +2288,7 @@ extern "C" struct moss_diarize_context* moss_diarize_init_from_file(const char*
+ extern "C" void moss_diarize_free(struct moss_diarize_context* ctx) {
+     if (!ctx)
+         return;
++    moss_diarize_graph_cache_clear(ctx, 0);
+     if (ctx->kv_buf)
+         ggml_backend_buffer_free(ctx->kv_buf);
+     if (ctx->kv_ctx)

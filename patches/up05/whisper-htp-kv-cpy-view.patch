@@ -1,0 +1,58 @@
+diff --git a/src/crispasr.cpp b/src/crispasr.cpp
+index 1f12fd939..89d964c24 100644
+--- a/src/crispasr.cpp
++++ b/src/crispasr.cpp
+@@ -2827,8 +2827,17 @@ static struct ggml_cgraph* whisper_build_graph_encoder(whisper_context& wctx, wh
+ 
+             if (wctx.params.flash_attn) {
+                 // Padding reserves storage; it is not an attention position or mask.
+-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, Kcur, ggml_view_1d(ctx0, kv_pad.k, n_ctx * n_state, 0)));
+-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, Vcur, ggml_view_1d(ctx0, kv_pad.v, n_ctx * n_state, 0)));
++                // 2-D views with the same extents as Kcur/Vcur: identical bytes, but
++                // ggml-hexagon's HTP CPY solver only accepts F32 -> F16 conversion
++                // when src/dst shapes match (a flat 1-D view aborts the scheduler).
++                ggml_build_forward_expand(
++                    gf, ggml_cpy(ctx0, Kcur,
++                                 ggml_view_2d(ctx0, kv_pad.k, n_state, n_ctx,
++                                              n_state * ggml_element_size(kv_pad.k), 0)));
++                ggml_build_forward_expand(
++                    gf, ggml_cpy(ctx0, Vcur,
++                                 ggml_view_2d(ctx0, kv_pad.v, n_state, n_ctx,
++                                              n_state * ggml_element_size(kv_pad.v), 0)));
+ 
+                 struct ggml_tensor* K =
+                     ggml_view_3d(ctx0, kv_pad.k, n_state_head, n_ctx, n_head, ggml_element_size(kv_pad.k) * n_state,
+@@ -2974,10 +2983,14 @@ static struct ggml_cgraph* whisper_build_graph_cross(whisper_context& wctx, whis
+         struct ggml_tensor* v;
+ 
+         if (wctx.params.flash_attn) {
+-            k = ggml_view_1d(ctx0, wstate.kv_cross.k, n_state * n_ctx,
++            // Same-shape 2-D views (same bytes as the former 1-D views): HTP CPY
++            // only converts F32 -> F16 when src/dst shapes match.
++            k = ggml_view_2d(ctx0, wstate.kv_cross.k, n_state, n_ctx,
++                             ggml_element_size(wstate.kv_cross.k) * n_state,
+                              (ggml_element_size(wstate.kv_cross.k) * n_state) * (il * n_ctx_pad));
+ 
+-            v = ggml_view_1d(ctx0, wstate.kv_cross.v, n_state * n_ctx,
++            v = ggml_view_2d(ctx0, wstate.kv_cross.v, n_state, n_ctx,
++                             ggml_element_size(wstate.kv_cross.v) * n_state,
+                              (ggml_element_size(wstate.kv_cross.v) * n_state) * (il * n_ctx_pad));
+         } else {
+             Vcross = ggml_transpose(ctx0, ggml_reshape_2d(ctx0, Vcross, n_state, n_ctx));
+@@ -3203,10 +3216,14 @@ static struct ggml_cgraph* whisper_build_graph_decoder(whisper_context& wctx, wh
+                 struct ggml_tensor* v;
+ 
+                 if (wctx.params.flash_attn) {
+-                    k = ggml_view_1d(ctx0, kv_self.k, n_tokens * n_state,
++                    // Same-shape 2-D views (same bytes as the former 1-D views):
++                    // HTP CPY only converts F32 -> F16 when shapes match.
++                    k = ggml_view_2d(ctx0, kv_self.k, n_state, n_tokens,
++                                     ggml_element_size(kv_self.k) * n_state,
+                                      (ggml_element_size(kv_self.k) * n_state) * (il * n_ctx + kv_head));
+ 
+-                    v = ggml_view_1d(ctx0, kv_self.v, n_tokens * n_state,
++                    v = ggml_view_2d(ctx0, kv_self.v, n_state, n_tokens,
++                                     ggml_element_size(kv_self.v) * n_state,
+                                      (ggml_element_size(kv_self.v) * n_state) * (il * n_ctx + kv_head));
+                 } else {
+                     Vcur = ggml_transpose(ctx0, ggml_reshape_2d(ctx0, Vcur, n_state, n_tokens));
