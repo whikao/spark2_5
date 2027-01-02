@@ -1,0 +1,199 @@
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -2524,6 +2524,84 @@
+     }
+ }
+ 
++// ---- ADD probe (diagnostic only, enabled by GGML_HEXAGON_ADD_DUMP=1) ----
++// After each synchronize, every F32 ADD with dim0-broadcast bias ([T,D]+[1,D])
++// that ran on HTP is read back and compared against a CPU reference, printing
++// the shape, error count, which rows/cols are wrong and a few sample values.
++static const ggml_cgraph * g_hex_add_dump_graph = nullptr;
++
++static void ggml_hex_dump_add_probe(const ggml_cgraph * graph) {
++    for (int idx = 0; idx < graph->n_nodes; ++idx) {
++        const struct ggml_tensor * n = graph->nodes[idx];
++        if (!n || n->op != GGML_OP_ADD || n->type != GGML_TYPE_F32) {
++            continue;
++        }
++        const struct ggml_tensor * a = n->src[0];
++        const struct ggml_tensor * b = n->src[1];
++        if (!a || !b || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
++            continue;
++        }
++        if (b->ne[0] != 1 || b->ne[1] <= 1 || a->ne[2] != 1 || a->ne[3] != 1) {
++            continue;
++        }
++        if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(n)) {
++            continue;
++        }
++        const int64_t ne0   = n->ne[0];
++        const int64_t nrows = n->ne[1];
++        if (ne0 <= 0 || nrows <= 0 || ne0 * nrows > 32ll * 1024 * 1024) {
++            continue;
++        }
++
++        std::vector<float> ha((size_t) (ne0 * nrows));
++        std::vector<float> hb((size_t) nrows);
++        std::vector<float> ho((size_t) (ne0 * nrows));
++        ggml_backend_tensor_get(a, ha.data(), 0, ggml_nbytes(a));
++        ggml_backend_tensor_get(b, hb.data(), 0, ggml_nbytes(b));
++        ggml_backend_tensor_get(n, ho.data(), 0, ggml_nbytes(n));
++
++        int64_t bad = 0, bad_rows = 0, bad_cols = 0;
++        int64_t first_bad_row = -1, last_bad_row = -1, first_bad_col = -1, last_bad_col = -1;
++        double max_err = 0.0;
++        int printed = 0;
++        std::vector<uint8_t> row_bad((size_t) nrows, 0), col_bad((size_t) ne0, 0);
++
++        for (int64_t r = 0; r < nrows; ++r) {
++            const float bias = hb[(size_t) r];
++            const float * arow = ha.data() + (size_t) r * (size_t) ne0;
++            const float * orow = ho.data() + (size_t) r * (size_t) ne0;
++            for (int64_t c = 0; c < ne0; ++c) {
++                const float exp_v = arow[c] + bias;
++                const float got_v = orow[c];
++                const bool is_nan = std::isnan(got_v);
++                const bool mismatch = is_nan || !(std::fabs(got_v - exp_v) <= 1e-4f * (1.0f + std::fabs(exp_v)));
++                if (!mismatch) {
++                    continue;
++                }
++                bad++;
++                if (!row_bad[(size_t) r]) { row_bad[(size_t) r] = 1; bad_rows++; if (first_bad_row < 0) first_bad_row = r; last_bad_row = r; }
++                if (!col_bad[(size_t) c]) { col_bad[(size_t) c] = 1; bad_cols++; if (first_bad_col < 0) first_bad_col = c; last_bad_col = c; }
++                const double err = is_nan ? 1e30 : std::fabs((double) got_v - (double) exp_v);
++                if (err > max_err) {
++                    max_err = err;
++                }
++                if (printed < 6) {
++                    fprintf(stderr, "ADD_DUMP  sample node=%s r=%lld c=%lld got=%.6g exp=%.6g (a=%.6g b=%.6g)\n",
++                            n->name[0] ? n->name : "-", (long long) r, (long long) c,
++                            (double) got_v, (double) exp_v, (double) arow[c], (double) bias);
++                    printed++;
++                }
++            }
++        }
++        fprintf(stderr, "ADD_DUMP node=%s a=[%lld,%lld] b=[1,%lld] bad=%lld/%lld maxerr=%.6g badrows=%lld[%lld..%lld] badcols=%lld[%lld..%lld]\n",
++                n->name[0] ? n->name : "-", (long long) ne0, (long long) nrows, (long long) nrows,
++                (long long) bad, (long long) (ne0 * nrows), max_err,
++                (long long) bad_rows, (long long) first_bad_row, (long long) last_bad_row,
++                (long long) bad_cols, (long long) first_bad_col, (long long) last_bad_col);
++        fflush(stderr);
++    }
++}
++
+ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
+ 
+@@ -2580,6 +2658,10 @@
+         return GGML_STATUS_FAILED;
+     }
+ 
++    if (getenv("GGML_HEXAGON_ADD_DUMP")) {
++        g_hex_add_dump_graph = graph;
++    }
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+@@ -2593,6 +2675,12 @@
+     if (sess->last_error > HTP_STATUS_OK) {
+         GGML_ABORT("ggml-hex: %s synchronize failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+     }
++
++    if (g_hex_add_dump_graph) {
++        const ggml_cgraph * g = g_hex_add_dump_graph;
++        g_hex_add_dump_graph = nullptr;
++        ggml_hex_dump_add_probe(g);
++    }
+ }
+ 
+ enum ggml_hexagon_mem_range_type {
+@@ -3141,6 +3229,87 @@
+         if (supp) {
+             supp = htp_kparams_check(sess, op);
+         }
++        // SM8850 HTP v81: ADD is miscomputed on HTP for non-F32, non-contiguous
++        // or broadcast operands (same finding as the whisper.cpp hexagon fork).
++        // GGML_HEXAGON_ADD_FALLBACK selects what is pushed back to CPU:
++        //   b0 (default):      only F32 ADD broadcast on dim0 ([T,D]+[1,D]) falls back
++        //   b1:                only F32 ADD broadcast on dim1 ([D,T]+[D,1]) falls back
++        //   all / 2:           keep only contiguous same-shape F32 ADD on HTP
++        //   f16 / 1:           only non-F32 ADD falls back
++        //   off / 0:           no fallback (old behaviour)
++        //   diag:              same fallback as all + print each rejected ADD shape to stderr
++        if (supp && op->op == GGML_OP_ADD) {
++            static const int add_fallback_mode = []() {
++                const char * s = getenv("GGML_HEXAGON_ADD_FALLBACK");
++                if (!s || !*s) return 3;
++                if (s[0] == 'd') return 2;                     // diag == all + dump
++                if (s[0] == 'b' && s[1] == '0') return 3;
++                if (s[0] == 'b' && s[1] == '1') return 4;
++                if (s[0] == 'a') return 2;
++                if (s[0] == 'o' || (s[0] == '0' && !s[1])) return 0;
++                if (s[0] == 'f' || (s[0] == '1' && !s[1])) return 1;
++                return 3;
++            }();
++            static const bool add_fallback_diag = []() {
++                const char * s = getenv("GGML_HEXAGON_ADD_FALLBACK");
++                return s && strncmp(s, "diag", 4) == 0;
++            }();
++            const struct ggml_tensor * a = op->src[0];
++            const struct ggml_tensor * b = op->src[1];
++            if (a && b) {
++                const bool both_f32 = a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32;
++                const bool same_shape = ggml_are_same_shape(a, b);
++                const bool contig = ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
++                                    ggml_is_contiguous(op);
++                bool reject = false;
++                if (add_fallback_mode == 1) {
++                    reject = !both_f32;
++                } else if (add_fallback_mode == 2) {
++                    reject = !both_f32 || !same_shape || !contig;
++                } else if (add_fallback_mode == 3) {
++                    reject = both_f32 && !same_shape &&
++                             ((a->ne[0] == 1) != (b->ne[0] == 1)) &&
++                             a->ne[1] == b->ne[1] && a->ne[2] == b->ne[2] && a->ne[3] == b->ne[3];
++                } else if (add_fallback_mode == 4) {
++                    reject = both_f32 && !same_shape &&
++                             ((a->ne[1] == 1) != (b->ne[1] == 1)) &&
++                             a->ne[0] == b->ne[0] && a->ne[2] == b->ne[2] && a->ne[3] == b->ne[3];
++                }
++                if (reject) {
++                    supp = false;
++                }
++            }
++            if (add_fallback_diag && !supp && a && b) {
++                // diag: list unique rejected ADD shapes (dedup by op pointer + shape hash)
++                struct add_diag_rec { const void * p; uint64_t sig; };
++                static add_diag_rec seen[512];
++                static int n_seen = 0;
++                auto ne_hash = [](const struct ggml_tensor * t) {
++                    return (uint64_t) t->ne[0] * 1000003ULL ^
++                           ((uint64_t) t->ne[1] << 17) ^ ((uint64_t) t->ne[2] << 33) ^
++                           ((uint64_t) t->ne[3] << 47);
++                };
++                const uint64_t sig = ne_hash(a) ^ (ne_hash(b) * 31ULL) ^ (ne_hash(op) * 131ULL);
++                bool dup = false;
++                for (int i = 0; i < n_seen; i++) {
++                    if (seen[i].p == (const void *) op && seen[i].sig == sig) { dup = true; break; }
++                }
++                if (!dup && n_seen < 512) {
++                    seen[n_seen].p   = (const void *) op;
++                    seen[n_seen].sig = sig;
++                    fprintf(stderr,
++                        "ADD_FALLBACK[%d] %s | a: %s [%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] nb1=%lld c=%d"
++                        " | b: %s [%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] nb1=%lld c=%d"
++                        " | out: [%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] c=%d same=%d\n",
++                        n_seen + 1, op->name[0] ? op->name : "-",
++                        ggml_type_name(a->type), a->ne[0], a->ne[1], a->ne[2], a->ne[3], (long long) a->nb[1], (int) ggml_is_contiguous(a),
++                        ggml_type_name(b->type), b->ne[0], b->ne[1], b->ne[2], b->ne[3], (long long) b->nb[1], (int) ggml_is_contiguous(b),
++                        op->ne[0], op->ne[1], op->ne[2], op->ne[3], (int) ggml_is_contiguous(op), (int) ggml_are_same_shape(a, b));
++                    fflush(stderr);
++                    n_seen++;
++                }
++            }
++        }
+     }
+ 
+     ggml_hexagon_dump_op_supp(sess->c_name(), op, supp);

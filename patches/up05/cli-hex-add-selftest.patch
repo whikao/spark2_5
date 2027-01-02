@@ -1,0 +1,178 @@
+diff --git a/examples/cli/cli.cpp b/examples/cli/cli.cpp
+index 467380a..e46ac69 100644
+--- a/examples/cli/cli.cpp
++++ b/examples/cli/cli.cpp
+@@ -2,6 +2,8 @@
+ #include "common-crispasr.h"
+ 
+ #include "crispasr.h"
++#include "ggml-backend.h"
++#include "ggml-alloc.h"
+ #include "grammar-parser.h"
+ #include "whisper_params.h"       // struct whisper_params (shared with crispasr_*)
+ #include "crispasr_backend.h"     // crispasr_run_backend() dispatch entry point
+@@ -2772,6 +2774,151 @@ static bool crispasr_effective_backend_is_whisper(const whisper_params& params)
+     return params.backend.empty() || params.backend == "whisper";
+ }
+ 
++// ---- Hexagon HTP ADD self-test (diagnostic only) -------------------------
++// Enabled with CRISPASR_HEX_ADD_SELFTEST=1. Runs ggml_add([ne0,rows] + [1,rows])
++// directly on the HTP backend over a matrix of shapes and compares against a
++// scalar CPU reference, printing where the mismatches occur.
++static int hex_add_selftest_case(ggml_backend_t backend, int ne0, int nrows) {
++    const size_t na = (size_t) ne0 * (size_t) nrows;
++    std::vector<float> ha(na), hb((size_t) nrows), ho(na);
++    for (size_t i = 0; i < na; i++) {
++        ha[i] = (float) ((int) (i % 1021) - 510) * 0.03125f;
++    }
++    for (size_t i = 0; i < nrows; i++) {
++        hb[i] = (float) ((int) (i % 257) - 128) * 0.0625f + 1.0f;
++    }
++
++    struct ggml_init_params ip;
++    ip.mem_size   = ggml_tensor_overhead() * 8 + ggml_graph_overhead() + 65536;
++    ip.mem_buffer = NULL;
++    ip.no_alloc   = true;
++    struct ggml_context * ctx = ggml_init(ip);
++    struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, nrows);
++    struct ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, nrows);
++    struct ggml_tensor * c = ggml_add(ctx, a, b);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    if (!buf) {
++        fprintf(stderr, "ADD_SELFTEST ne0=%d rows=%d: alloc failed\n", ne0, nrows);
++        ggml_free(ctx);
++        return 1;
++    }
++
++    ggml_backend_tensor_set(a, ha.data(), 0, ggml_nbytes(a));
++    ggml_backend_tensor_set(b, hb.data(), 0, ggml_nbytes(b));
++
++    struct ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, c);
++    ggml_backend_graph_compute(backend, gf);
++    ggml_backend_synchronize(backend);
++    ggml_backend_tensor_get(c, ho.data(), 0, ggml_nbytes(c));
++
++    int64_t bad = 0, bad_rows = 0, bad_cols = 0;
++    int64_t rmin = -1, rmax = -1, cmin = -1, cmax = -1;
++    double max_err = 0.0;
++    std::vector<uint8_t> row_bad((size_t) nrows, 0), col_bad((size_t) ne0, 0);
++    int printed = 0;
++    for (int r = 0; r < nrows; r++) {
++        const float bias = hb[(size_t) r];
++        const float * arow = ha.data() + (size_t) r * (size_t) ne0;
++        const float * orow = ho.data() + (size_t) r * (size_t) ne0;
++        for (int col = 0; col < ne0; col++) {
++            const float exp_v = arow[col] + bias;
++            const float got_v = orow[col];
++            const bool is_nan = std::isnan(got_v);
++            const bool mismatch = is_nan || !(std::fabs(got_v - exp_v) <= 1e-4f * (1.0f + std::fabs(exp_v)));
++            if (!mismatch) {
++                continue;
++            }
++            bad++;
++            if (!row_bad[(size_t) r]) { row_bad[(size_t) r] = 1; bad_rows++; if (rmin < 0) rmin = r; rmax = r; }
++            if (!col_bad[(size_t) col]) { col_bad[(size_t) col] = 1; bad_cols++; if (cmin < 0) cmin = col; cmax = col; }
++            const double err = is_nan ? 1e30 : std::fabs((double) got_v - (double) exp_v);
++            if (err > max_err) max_err = err;
++            if (printed < 4) {
++                fprintf(stderr, "ADD_SELFTEST   sample ne0=%d rows=%d r=%d c=%d got=%.6g exp=%.6g (a=%.6g b=%.6g)\n",
++                        ne0, nrows, r, col, (double) got_v, (double) exp_v, (double) arow[col], (double) bias);
++                printed++;
++            }
++        }
++    }
++    fprintf(stderr, "ADD_SELFTEST ne0=%d rows=%d bad=%lld/%zu maxerr=%.6g badrows=%lld[%lld..%lld] badcols=%lld[%lld..%lld] %s\n",
++            ne0, nrows, (long long) bad, na, max_err,
++            (long long) bad_rows, (long long) rmin, (long long) rmax,
++            (long long) bad_cols, (long long) cmin, (long long) cmax,
++            bad == 0 ? "PASS" : "FAIL");
++    fflush(stderr);
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return bad == 0 ? 0 : 1;
++}
++
++static int crispasr_hex_add_selftest(void) {
++    ggml_backend_load_all();
++    ggml_backend_dev_t dev = NULL;
++    const char * want_dev = getenv("CRISPASR_HEX_ADD_SELFTEST_DEV");
++    if (want_dev && *want_dev) {
++        dev = ggml_backend_dev_by_name(want_dev);
++    } else {
++        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++            ggml_backend_dev_t d = ggml_backend_dev_get(i);
++            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
++                dev = d;
++                break;
++            }
++        }
++    }
++    if (!dev) {
++        fprintf(stderr, "ADD_SELFTEST: no GPU/HTP device found\n");
++        return 2;
++    }
++    ggml_backend_t backend = ggml_backend_dev_init(dev, NULL);
++    if (!backend) {
++        fprintf(stderr, "ADD_SELFTEST: backend init failed\n");
++        return 2;
++    }
++    fprintf(stderr, "ADD_SELFTEST device=%s\n", ggml_backend_dev_name(dev));
++
++    std::vector<std::pair<int, int>> cases;
++    const char * custom = getenv("CRISPASR_HEX_ADD_SELFTEST_SHAPES");
++    if (custom && *custom) {
++        const char * p = custom;
++        while (*p) {
++            const int ne0 = atoi(p);
++            const char * x = strchr(p, 'x');
++            if (!x) {
++                break;
++            }
++            const int rows = atoi(x + 1);
++            if (ne0 > 0 && rows > 0) {
++                cases.emplace_back(ne0, rows);
++            }
++            const char * comma = strchr(x, ',');
++            if (!comma) {
++                break;
++            }
++            p = comma + 1;
++        }
++    } else {
++        const int ne0s[]  = { 32, 128, 1024, 1500, 1536, 2680, 2944, 3000, 3008, 3320 };
++        const int rowss[] = { 1, 2, 8, 16, 21, 22, 64, 128, 256, 1024, 1280 };
++        for (int ne0 : ne0s) {
++            for (int r : rowss) {
++                cases.emplace_back(ne0, r);
++            }
++        }
++    }
++
++    int fails = 0;
++    for (const auto & cs : cases) {
++        fails += hex_add_selftest_case(backend, cs.first, cs.second);
++    }
++    fprintf(stderr, "ADD_SELFTEST SUMMARY total=%zu fail=%d pass=%zu %s\n",
++            cases.size(), fails, cases.size() - (size_t) fails, fails ? "FAIL" : "ALL_PASS");
++    ggml_backend_free(backend);
++    return fails ? 1 : 0;
++}
++
+ int main(int argc, char** argv) {
+ #if defined(_WIN32)
+     // Set the console output code page to UTF-8, while command line arguments
+@@ -2803,6 +2950,12 @@ int main(int argc, char** argv) {
+     }
+ #endif
+ 
++    if (const char * st = getenv("CRISPASR_HEX_ADD_SELFTEST")) {
++        if (*st && strcmp(st, "0") != 0) {
++            return crispasr_hex_add_selftest();
++        }
++    }
++
+     whisper_params params;
+ 
+     // If the only argument starts with "@", read arguments line-by-line
