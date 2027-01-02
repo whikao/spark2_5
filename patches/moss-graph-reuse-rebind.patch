@@ -1,0 +1,169 @@
+--- a/src/moss_transcribe_diarize.cpp
++++ b/src/moss_transcribe_diarize.cpp
+@@ -252,6 +252,10 @@
+         uint64_t stamp = 0;
+     };
+     std::vector<graph_slot*> graph_cache;
++    // Graph slot whose tensors last received scheduler data/buffer pointers
++    // (nullptr = a non-cached temporary graph was allocated last). Cached
++    // graphs must be re-bound when this changes, see moss_diarize_sched_alloc.
++    graph_slot* active_slot = nullptr;
+     uint64_t graph_stamp = 0;
+ };
+ 
+@@ -281,6 +285,8 @@
+     std::vector<moss_diarize_context::graph_slot*> keep;
+     for (auto* s : ctx->graph_cache) {
+         if (kind == 0 || s->kind == kind) {
++            if (ctx->active_slot == s)
++                ctx->active_slot = nullptr;
+             if (s->ctx0)
+                 ggml_free(s->ctx0);
+             delete s;
+@@ -357,6 +363,8 @@
+                 victim = i;
+         auto* old = ctx->graph_cache[victim];
+         ctx->graph_cache.erase(ctx->graph_cache.begin() + victim);
++        if (ctx->active_slot == old)
++            ctx->active_slot = nullptr;
+         if (old->ctx0)
+             ggml_free(old->ctx0);
+         delete old;
+@@ -365,6 +373,40 @@
+     return slot;
+ }
+ 
++// Allocate a graph for execution through ctx->sched. `slot` is the cached graph
++// slot backing `gf`, or nullptr for a freshly built graph in compute_meta.
++//
++// ggml_gallocr treats any tensor with data != NULL as externally allocated
++// (ggml_gallocr_allocate_node / ggml_gallocr_reserve_n_impl skip it and mark
++// its node_alloc invalid). A cached graph's tensors keep the data/buffer
++// pointers assigned by the scheduler on a previous run; once other graphs ran
++// in between (encoder -> adaptor -> prefill -> decode), or the galloc vbuffer
++// was freed and reallocated for a larger graph, those pointers are stale or
++// point into a layout computed for another graph. On reuse galloc then skipped
++// the whole cached graph and left the stale pointers, which segfaulted on HTP
++// (and on CPU, e.g. adaptor T_enc 1252 -> 1296 -> 1372 -> 1252). Clear the
++// pointers and force a fresh reserve whenever the active graph changes; the
++// same graph running repeatedly (decode steps) keeps its allocation and pays
++// nothing extra.
++static bool moss_diarize_sched_alloc(moss_diarize_context* ctx, moss_diarize_context::graph_slot* slot,
++                                     ggml_cgraph* gf) {
++    if (slot != ctx->active_slot) {
++        if (slot) {
++            for (ggml_tensor* t = ggml_get_first_tensor(slot->ctx0); t != nullptr;
++                 t = ggml_get_next_tensor(slot->ctx0, t)) {
++                t->data = nullptr;
++                t->buffer = nullptr;
++            }
++            ggml_backend_sched_reset(ctx->sched);
++            if (!ggml_backend_sched_reserve(ctx->sched, gf))
++                return false;
++        }
++        ctx->active_slot = slot;
++    }
++    ggml_backend_sched_reset(ctx->sched);
++    return ggml_backend_sched_alloc_graph(ctx->sched, gf);
++}
++
+ 
+ 
+ // ===========================================================================
+@@ -927,10 +969,11 @@
+     // share is not HTP math. These sub-stages split it (only printed when
+     // CRISPASR_MOSS_DIARIZE_BENCH=1; no effect on the computation itself).
+     ggml_cgraph* gf = nullptr;
++    moss_diarize_context::graph_slot* slot = nullptr;
+     {
+         moss_diarize_bench_stage _b("enc_graph");
+         if (ctx->graph_reuse) {
+-            auto* slot = moss_diarize_graph_get(
++            slot = moss_diarize_graph_get(
+                 ctx, /*kind=*/1, T_mel, 0, [ctx, T_mel](uint8_t* arena, size_t size) {
+                     return moss_diarize_build_encoder_graph(ctx, T_mel, arena, size);
+                 });
+@@ -946,8 +989,7 @@
+                 return nullptr;
+             gf = bg.gf;
+         }
+-        ggml_backend_sched_reset(ctx->sched);
+-        if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
++        if (!moss_diarize_sched_alloc(ctx, slot, gf)) {
+             fprintf(stderr, "moss_diarize: encoder alloc failed\n");
+             return nullptr;
+         }
+@@ -1163,12 +1205,12 @@
+ 
+     // 2. Build (or reuse) adaptor graph: Linear(4096→1024) + SiLU + Linear(1024→1024) + LayerNorm
+     ggml_cgraph* gf = nullptr;
++    moss_diarize_context::graph_slot* slot = nullptr;
+     if (ctx->graph_reuse) {
+-        auto* slot = moss_diarize_graph_get(ctx, /*kind=*/4, T_merged, in_dim,
+-                                            [ctx, in_dim, T_merged](uint8_t* arena, size_t size) {
+-                                                return moss_diarize_build_adaptor_graph(ctx, in_dim, T_merged, arena,
+-                                                                                        size);
+-                                            });
++        slot = moss_diarize_graph_get(ctx, /*kind=*/4, T_merged, in_dim,
++                                      [ctx, in_dim, T_merged](uint8_t* arena, size_t size) {
++                                          return moss_diarize_build_adaptor_graph(ctx, in_dim, T_merged, arena, size);
++                                      });
+         if (!slot) {
+             fprintf(stderr, "moss_diarize: adaptor graph cache failed\n");
+             return nullptr;
+@@ -1182,8 +1224,7 @@
+         gf = bg.gf;
+     }
+ 
+-    ggml_backend_sched_reset(ctx->sched);
+-    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
++    if (!moss_diarize_sched_alloc(ctx, slot, gf)) {
+         fprintf(stderr, "moss_diarize: adaptor alloc failed\n");
+         return nullptr;
+     }
+@@ -1466,8 +1507,7 @@
+     ggml_set_output(emb);
+     ggml_build_forward_expand(gf, emb);
+ 
+-    ggml_backend_sched_reset(ctx->sched);
+-    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
++    if (!moss_diarize_sched_alloc(ctx, nullptr, gf)) {
+         ggml_free(ctx0);
+         return nullptr;
+     }
+@@ -1497,6 +1537,7 @@
+     const int Lk = n_past + n_tokens;
+ 
+     ggml_cgraph* gf = nullptr;
++    moss_diarize_context::graph_slot* slot = nullptr;
+     if (ctx->graph_reuse && n_tokens == 1) {
+         // Bucketed T=1 decode graph: one graph per Lk bucket, reused for every
+         // token until the bucket boundary is crossed. The graph is built with
+@@ -1511,12 +1552,11 @@
+             lb = ctx->kv_max_ctx;
+         if (lb < n_past + 1)
+             lb = n_past + 1;
+-        auto* slot = moss_diarize_graph_get(ctx, /*kind=*/3, lb, 0,
+-                                            [ctx, lb](uint8_t* arena, size_t size) {
+-                                                return moss_diarize_build_llm_kv_graph(ctx, 1, 0,
+-                                                                                       /*last_token_only=*/true, lb,
+-                                                                                       arena, size);
+-                                            });
++        slot = moss_diarize_graph_get(ctx, /*kind=*/3, lb, 0,
++                                      [ctx, lb](uint8_t* arena, size_t size) {
++                                          return moss_diarize_build_llm_kv_graph(ctx, 1, 0, /*last_token_only=*/true,
++                                                                                 lb, arena, size);
++                                      });
+         if (!slot) {
+             fprintf(stderr, "moss_diarize: llm decode graph cache failed\n");
+             return nullptr;
+@@ -1537,8 +1577,7 @@
+             return nullptr;
+         gf = bg.gf;
+     }
+-    ggml_backend_sched_reset(ctx->sched);
+-    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
++    if (!moss_diarize_sched_alloc(ctx, slot, gf)) {
+         fprintf(stderr, "moss_diarize: llm alloc failed\n");
+         return nullptr;
+     }
