@@ -1,0 +1,88 @@
+--- a/src/qwen3_asr.cpp
++++ b/src/qwen3_asr.cpp
+@@ -749,6 +749,47 @@
+ 
+ static const float kLayerNormEps = 1e-5f;
+ 
++// Audio conv front-end lowering.
++//
++// ggml_conv_2d() lowers to IM2COL + MUL_MAT: it materialises an
++// [N*OH*OW, IC*KH*KW] intermediate tensor in DDR and then runs a separate
++// MUL_MAT over it. For Qwen3-ASR conv2/conv3 that intermediate is
++// IC*KH*KW = 480*3*3 = 4320 wide, so the im2col buffer is written once and
++// read back once per conv.
++//
++// ggml_conv_2d_direct() emits GGML_OP_CONV_2D instead, which the Hexagon
++// backend runs as an implicit GEMM over sliding windows (htp-kparams.cpp
++// htp_kparams_conv2d_tiled / _win) with no im2col intermediate at all.
++//
++// Output layout and type are identical for both (ne = {OW, OH, OC, N}, F32),
++// so this is a drop-in swap. Numerics are NOT identical: the CONV_2D HMX
++// kernels accumulate in fp16 tiles (htp/conv2d-ops.c conv2d_hmx_wpack_thread
++// converts F32 weights to __fp16), while the IM2COL+MUL_MAT path stays F32.
++//
++// CRISPASR_QWEN3_ASR_CONV_DIRECT selects the lowering:
++//   unset / "0"  IM2COL + MUL_MAT (default, unchanged)
++//   "1"          CONV_2D for all three convs
++//   "2"          CONV_2D for conv2/conv3 only (conv1 has Cin=1)
++//   "3"          CONV_2D for conv1 only
++static int qwen3_asr_conv_direct_mode() {
++    static const int mode = []() {
++        const char* e = crispasr_env::get("CRISPASR_QWEN3_ASR_CONV_DIRECT");
++        if (!e || !e[0]) return 0;
++        const int v = std::atoi(e);
++        return (v >= 0 && v <= 3) ? v : 0;
++    }();
++    return mode;
++}
++
++static ggml_tensor* qwen3_asr_conv2d(ggml_context* c0, ggml_tensor* w, ggml_tensor* x, int which) {
++    const int mode = qwen3_asr_conv_direct_mode();
++    const bool direct = (mode == 1) || (mode == 2 && which >= 2) || (mode == 3 && which == 1);
++    if (direct) {
++        return ggml_conv_2d_direct(c0, w, x, 2, 2, 1, 1, 1, 1);
++    }
++    return ggml_conv_2d(c0, w, x, 2, 2, 1, 1, 1, 1);
++}
++
+ static ggml_cgraph* qwen3_asr_build_graph_conv(qwen3_asr_context* ctx, int T_chunk, int num_chunks) {
+     const auto& m = ctx->model;
+     const auto& hp = m.hparams;
+@@ -778,17 +819,17 @@
+     };
+ 
+     // Conv1: in=1, out=480, k=3, stride=2, pad=1
+-    ggml_tensor* cur = ggml_conv_2d(ctx0, m.audio.conv1_w, mel, 2, 2, 1, 1, 1, 1);
++    ggml_tensor* cur = qwen3_asr_conv2d(ctx0, m.audio.conv1_w, mel, 1);
+     cur = ggml_add(ctx0, cur, bias_4d(ctx0, m.audio.conv1_b));
+     cur = ggml_gelu_erf(ctx0, cur);
+ 
+     // Conv2: in=480, out=480, k=3, stride=2, pad=1
+-    cur = ggml_conv_2d(ctx0, m.audio.conv2_w, cur, 2, 2, 1, 1, 1, 1);
++    cur = qwen3_asr_conv2d(ctx0, m.audio.conv2_w, cur, 2);
+     cur = ggml_add(ctx0, cur, bias_4d(ctx0, m.audio.conv2_b));
+     cur = ggml_gelu_erf(ctx0, cur);
+ 
+     // Conv3: in=480, out=480, k=3, stride=2, pad=1
+-    cur = ggml_conv_2d(ctx0, m.audio.conv3_w, cur, 2, 2, 1, 1, 1, 1);
++    cur = qwen3_asr_conv2d(ctx0, m.audio.conv3_w, cur, 3);
+     cur = ggml_add(ctx0, cur, bias_4d(ctx0, m.audio.conv3_b));
+     cur = ggml_gelu_erf(ctx0, cur);
+ 
+@@ -913,13 +954,13 @@
+         return ggml_cast(c0, ggml_reshape_4d(c0, b, 1, 1, b->ne[0], 1), GGML_TYPE_F32);
+     };
+ 
+-    ggml_tensor* cur = ggml_conv_2d(ctx0, m.audio.conv1_w, mel, 2, 2, 1, 1, 1, 1);
++    ggml_tensor* cur = qwen3_asr_conv2d(ctx0, m.audio.conv1_w, mel, 1);
+     cur = ggml_add(ctx0, cur, bias_4d(ctx0, m.audio.conv1_b));
+     cur = ggml_gelu_erf(ctx0, cur);
+-    cur = ggml_conv_2d(ctx0, m.audio.conv2_w, cur, 2, 2, 1, 1, 1, 1);
++    cur = qwen3_asr_conv2d(ctx0, m.audio.conv2_w, cur, 2);
+     cur = ggml_add(ctx0, cur, bias_4d(ctx0, m.audio.conv2_b));
+     cur = ggml_gelu_erf(ctx0, cur);
+-    cur = ggml_conv_2d(ctx0, m.audio.conv3_w, cur, 2, 2, 1, 1, 1, 1);
++    cur = qwen3_asr_conv2d(ctx0, m.audio.conv3_w, cur, 3);
+     cur = ggml_add(ctx0, cur, bias_4d(ctx0, m.audio.conv3_b));
+     cur = ggml_gelu_erf(ctx0, cur);
+     // cur ne = (T_out, F_out, 480, num_chunks)
